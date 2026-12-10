@@ -136,7 +136,7 @@ export async function installMonetaAuth(app: ExpressApp, logger: Logger): Promis
         // login + PKCE still gate token issuance, yet a phished user could be
         // walked through authorizing a malicious client. Warn, don't fail.
         logger.warn(
-            "MCP_ALLOWED_CLIENT_REDIRECT_URIS is unset — dynamic client registration accepts any " +
+            "MCP_ALLOWED_CLIENT_REDIRECT_URIS is unset or blank — dynamic client registration accepts any " +
                 "redirect_uri. Set an allow-list for production deployments."
         );
     }
