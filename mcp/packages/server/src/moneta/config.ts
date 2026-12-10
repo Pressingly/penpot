@@ -12,7 +12,8 @@
  *   OIDC_CLIENT_SECRET               optional — public/PKCE clients have none
  *   MCP_BASE_URL                     public URL of this server (https://design-mcp.<domain>)
  *   MCP_ALLOWED_ORIGINS              CSV CORS allow-list, or '*'
- *   MCP_ALLOWED_CLIENT_REDIRECT_URIS CSV allow-list for DCR redirect URIs (unset = allow all)
+ *   MCP_ALLOWED_CLIENT_REDIRECT_URIS CSV allow-list for DCR redirect URIs (unset or blank = allow all;
+ *                                    syntax in redirect-uri.ts)
  *   MCP_OAUTH_STORAGE_URL            redis://valkey:6379/13 — persistent OAuth state (unset = in-memory)
  *   MCP_JWT_SIGNING_KEY              storage-encryption key fallback when no client secret
  *   MCP_ENV                          'production' warns when storage is left in-memory
@@ -43,7 +44,7 @@ export interface MonetaAuthConfig {
     callbackUrl: string;
     /** CORS allow-list; ["*"] means any origin. */
     allowedOrigins: string[];
-    /** DCR redirect-URI allow-list; null means allow all. */
+    /** DCR redirect-URI allow-list; null (variable unset or blank) means allow all, [] allows nothing. */
     allowedClientRedirectUris: string[] | null;
     storageUrl: string | undefined;
     /** Key material for at-rest encryption of OAuth state in Valkey. */
@@ -61,6 +62,10 @@ export interface MonetaAuthConfig {
  */
 export function monetaAuthEnabled(): boolean {
     return Boolean(process.env.COGNITO_USER_POOL_ID);
+}
+
+function isBlank(value: string | undefined): boolean {
+    return (value ?? "").trim() === "";
 }
 
 function csv(value: string | undefined): string[] {
@@ -104,7 +109,7 @@ export function loadMonetaAuthConfig(): MonetaAuthConfig {
     const upstreamTokenUrl = (process.env.COGNITO_UPSTREAM_TOKEN_URL ?? "").trim() || undefined;
 
     const origins = csv(process.env.MCP_ALLOWED_ORIGINS);
-    const redirectUris = csv(process.env.MCP_ALLOWED_CLIENT_REDIRECT_URIS);
+    const rawRedirectUris = process.env.MCP_ALLOWED_CLIENT_REDIRECT_URIS;
 
     return {
         userPoolId,
@@ -115,7 +120,7 @@ export function loadMonetaAuthConfig(): MonetaAuthConfig {
         baseUrl,
         callbackUrl: `${baseUrl}${CALLBACK_PATH}`,
         allowedOrigins: origins.length > 0 ? origins : [baseUrl],
-        allowedClientRedirectUris: redirectUris.length > 0 ? redirectUris : null,
+        allowedClientRedirectUris: isBlank(rawRedirectUris) ? null : csv(rawRedirectUris),
         storageUrl,
         encryptionSecret,
         upstreamAuthUrl,

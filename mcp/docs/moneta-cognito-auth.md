@@ -62,7 +62,7 @@ upstream `/mcp/stream?userToken=<JWE>` path effectively retires in this mode
 | `OIDC_CLIENT_SECRET` | Optional — omit for public/PKCE clients. |
 | `MCP_BASE_URL` | Public URL of this server, e.g. `https://design-mcp.<domain>`. |
 | `MCP_ALLOWED_ORIGINS` | CSV CORS allow-list, or `*` (dev/Inspector). |
-| `MCP_ALLOWED_CLIENT_REDIRECT_URIS` | CSV allow-list for DCR redirect URIs; unset = allow all. |
+| `MCP_ALLOWED_CLIENT_REDIRECT_URIS` | CSV allow-list for DCR redirect URIs; unset or blank = allow all. Entries: `http://localhost:*/*` (any port), `https://claude.ai/*` (exact host, glob path), `https://*.example.com/cb` (exactly one extra DNS label: not `example.com`, `a.b.example.com` or `evil-example.com`). Any other `*` in a host (`*`, `*.com`, `app-*.example.com`), userinfo, a query or a fragment makes the entry invalid: it is logged at startup and matches nothing, and a list with no valid entry refuses every registration. Redirect URIs carrying a fragment are always refused. |
 | `MCP_OAUTH_STORAGE_URL` | `redis://valkey:6379/13` — encrypted OAuth state (AES-256-GCM, key HKDF-derived from `OIDC_CLIENT_SECRET` or `MCP_JWT_SIGNING_KEY`). Unset = in-memory. |
 | `MCP_JWT_SIGNING_KEY` | Storage-encryption key material when there is no client secret. |
 | `MCP_ENV` | `production` logs a warning when storage is in-memory. |
