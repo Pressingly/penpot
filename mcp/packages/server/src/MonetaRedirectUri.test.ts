@@ -7,6 +7,7 @@ import { MonetaClientsStore } from "./moneta/provider";
 import {
     compileRedirectAllowList,
     globMatch,
+    matchesRedirectPattern,
     parseRedirectPattern,
     redirectUriAllowed,
     type RedirectPattern,
@@ -89,14 +90,40 @@ test("a host wildcard still applies the path pattern", () => {
     assertRefused(["https://*.example.com/cb"], ["https://a.example.com/other", "https://a.example.com/cb/extra"]);
 });
 
-test("a host wildcard never matches an IP address", () => {
+test("a host wildcard over a numeric suffix is an invalid entry", () => {
     assertInvalid("https://*.0.0.1/cb");
-    assertRefused(["http://*.example.com/cb"], ["http://127.0.0.1/cb", "http://[::1]/cb"]);
+});
+
+test("a one-label host pattern never matches an IP address, even unvalidated", () => {
+    const pattern: RedirectPattern = {
+        scheme: "http",
+        host: { kind: "oneLabel", suffix: "0.0.1" },
+        port: null,
+        path: "",
+    };
+    assert.equal(matchesRedirectPattern("http://127.0.0.1/cb", pattern), false);
 });
 
 test("a host wildcard works for custom schemes", () => {
     assertAllowed(["cursor://*.cursor-retrieval.app/*"], ["cursor://anysphere.cursor-retrieval.app/callback"]);
-    assertRefused(["cursor://*.cursor-retrieval.app/*"], ["cursor://a.b.cursor-retrieval.app/callback"]);
+    assertRefused(
+        ["cursor://*.cursor-retrieval.app/*"],
+        [
+            "cursor://a.b.cursor-retrieval.app/callback",
+            "cursor://a%2eb.cursor-retrieval.app/callback",
+            "cursor://a.cursor-retrieval.app:80/callback",
+        ]
+    );
+});
+
+test("custom and websocket schemes compare ports exactly", () => {
+    assertAllowed(["wss://h.example.com/cb"], ["wss://h.example.com/cb", "wss://h.example.com:443/cb"]);
+    assertRefused(["wss://h.example.com/cb"], ["wss://h.example.com:80/cb"]);
+    assertAllowed(["wss://h.example.com:443/cb"], ["wss://h.example.com/cb"]);
+    assertAllowed(["claude://claude.ai/mcp-auth-callback/sdk"], ["claude://claude.ai/mcp-auth-callback/sdk"]);
+    assertRefused(["claude://claude.ai/mcp-auth-callback/sdk"], ["claude://claude.ai:80/mcp-auth-callback/sdk"]);
+    assertAllowed(["cursor://anysphere.app:7000/cb"], ["cursor://anysphere.app:7000/cb"]);
+    assertRefused(["cursor://anysphere.app:7000/cb"], ["cursor://anysphere.app/cb"]);
 });
 
 test("wildcards that are not a whole leftmost label are invalid entries", () => {
@@ -135,6 +162,25 @@ test("malformed entries are invalid", () => {
         "http://localhost:3*/cb",
         "http://[::1/cb",
         "http://[::1]x/cb",
+        "https://claude.ai:0443/cb",
+        "https://claude.ai:99999/cb",
+        "https://claude.ai:65536/cb",
+    ]) {
+        assertInvalid(entry);
+    }
+});
+
+test("entries that URL parsing would never reproduce are invalid", () => {
+    for (const entry of [
+        "https://bücher.de/cb",
+        "https://*.bücher.de/cb",
+        "http://127.1:*/*",
+        "http://0x7f.0.0.1/cb",
+        "https://clau de.ai/cb",
+        "https://claude.ai/ cb",
+        "https://claude.ai/a/../cb",
+        "http://::1/cb",
+        "http://[0:0::1]:*/*",
     ]) {
         assertInvalid(entry);
     }
@@ -201,6 +247,15 @@ test("userinfo and fragments in candidate URIs never match", () => {
     );
 });
 
+test("a canonical punycode host entry matches its IDN candidates", () => {
+    assertAllowed(["https://xn--bcher-kva.de/cb"], ["https://bücher.de/cb", "https://xn--bcher-kva.de/cb"]);
+});
+
+test("a query on a candidate does not change the decision", () => {
+    assertAllowed(["https://claude.ai/api/mcp/auth_callback"], ["https://claude.ai/api/mcp/auth_callback?x=1"]);
+    assertRefused(["https://*.example.com/cb"], ["https://a.b.example.com/cb?x=a.example.com"]);
+});
+
 test("unparseable candidate URIs never match", () => {
     assertRefused(
         ["https://*.example.com/cb", "http://localhost:*/*"],
@@ -238,6 +293,15 @@ const CONFIGURED_ALLOW_LISTS: Record<string, string[]> = {
         "https://askii-mall-mcpo.askii.ai/oauth/callback",
         "https://askii.ai/oauth/callback",
     ],
+    "GKE foss-tenant penpot-mcp chart values": [
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://claude.com/api/mcp/auth_callback",
+        "claude://claude.ai/mcp-auth-callback/sdk",
+        "http://localhost:*/*",
+        "http://127.0.0.1:*/*",
+        "http://[::1]:*/*",
+        "https://askii.ai/oauth/callback",
+    ],
     "GKE prod penpot-mcp manifest": [
         "https://claude.ai/*",
         "https://claude.com/*",
@@ -249,18 +313,45 @@ const CONFIGURED_ALLOW_LISTS: Record<string, string[]> = {
     ],
 };
 
-const REGISTERED_REDIRECT_SHAPES = [
+const COMMON_REDIRECT_SHAPES = [
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
     "http://localhost:6274/oauth/callback",
     "http://127.0.0.1:33418/callback",
 ];
 
+const EXPECTED_REDIRECT_SHAPES: Record<string, string[]> = {
+    "foss-server-bundle docker-compose default": [
+        ...COMMON_REDIRECT_SHAPES,
+        "claude://claude.ai/mcp-auth-callback/sdk",
+        "http://[::1]:8080/callback",
+    ],
+    "askii common.yml": [
+        ...COMMON_REDIRECT_SHAPES,
+        "claude://claude.ai/mcp-auth-callback/sdk",
+        "http://[::1]:8080/callback",
+        "https://askii-mall-mcpo.askii.ai/oauth/callback",
+        "https://askii.ai/oauth/callback",
+    ],
+    "GKE foss-tenant penpot-mcp chart values": [
+        ...COMMON_REDIRECT_SHAPES,
+        "claude://claude.ai/mcp-auth-callback/sdk",
+        "http://[::1]:8080/callback",
+        "https://askii.ai/oauth/callback",
+    ],
+    "GKE prod penpot-mcp manifest": [
+        ...COMMON_REDIRECT_SHAPES,
+        "https://askii.ai/oauth/callback",
+        "https://askii-mall-developer.askii.ai/oauth/callback",
+        "https://askii-mall-mcpo.askii.ai/oauth/callback",
+    ],
+};
+
 test("currently configured allow-lists stay valid and keep admitting known clients", () => {
     for (const [name, entries] of Object.entries(CONFIGURED_ALLOW_LISTS)) {
         const { patterns, rejected } = compileRedirectAllowList(entries);
         assert.deepEqual(rejected, [], name);
-        for (const uri of REGISTERED_REDIRECT_SHAPES) {
+        for (const uri of EXPECTED_REDIRECT_SHAPES[name]) {
             assert.equal(redirectUriAllowed(uri, patterns), true, `${name}: ${uri}`);
         }
     }

@@ -42,7 +42,9 @@ export interface CompiledRedirectAllowList {
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const SCHEME_PREFIX = /^([a-z][a-z0-9+.-]*):\/\//i;
-const PATTERN_PORT = /^(\d{1,5}|\*)$/;
+const PATTERN_PORT = /^(\*|0|[1-9]\d{0,4})$/;
+const MAX_PORT = 65535;
+const SPECIAL_SCHEME_PORTS: Record<string, string> = { http: "80", https: "443", ws: "80", wss: "443", ftp: "21" };
 const HOST_LABEL = /^[a-z0-9_-]+$/;
 const NUMERIC_LABEL = /^\d+$/;
 
@@ -112,22 +114,62 @@ export function parseRedirectPattern(entry: string): ParsedRedirectPattern {
     if (!hostPort) {
         return invalid("malformed host");
     }
-    if (hostPort.port !== null && !PATTERN_PORT.test(hostPort.port)) {
-        return invalid("the port must be a number or *");
+    if (hostPort.port !== null && !isValidPatternPort(hostPort.port)) {
+        return invalid("the port must be * or a number from 0 to 65535 without leading zeros");
     }
     const host = parseHostPattern(hostPort.host.toLowerCase());
     if (typeof host === "string") {
         return invalid(host);
     }
-    return {
-        ok: true,
-        pattern: {
-            scheme: schemeMatch[1].toLowerCase(),
-            host,
-            port: hostPort.port,
-            path: slash === -1 ? "" : rest.slice(slash),
-        },
+    const pattern: RedirectPattern = {
+        scheme: schemeMatch[1].toLowerCase(),
+        host,
+        port: hostPort.port,
+        path: slash === -1 ? "" : rest.slice(slash),
     };
+    return survivesUrlParsing(pattern) ? { ok: true, pattern } : invalid(NOT_CANONICAL);
+}
+
+const NOT_CANONICAL =
+    "a URI never parses to this host, port or path (write IDN hosts in punycode, IPv4 in dotted form, " +
+    "and percent-encode the path)";
+
+function isValidPatternPort(port: string): boolean {
+    return PATTERN_PORT.test(port) && (port === "*" || Number(port) <= MAX_PORT);
+}
+
+function probeHost(host: HostPattern): string {
+    return host.kind === "exact" ? host.host : `x.${host.suffix}`;
+}
+
+/**
+ * Candidates are compared after WHATWG URL parsing, so a pattern whose literal
+ * parts do not come back unchanged from the same parser could never match.
+ */
+function survivesUrlParsing(pattern: RedirectPattern): boolean {
+    const host = probeHost(pattern.host);
+    const literalPort = pattern.port === null || pattern.port === "*" ? null : pattern.port;
+    const path = pattern.path.replaceAll("*", "x");
+    const authority = (host.includes(":") ? `[${host}]` : host) + (literalPort === null ? "" : `:${literalPort}`);
+    let probe: URL;
+    try {
+        probe = new URL(`${pattern.scheme}://${authority}${path}`);
+    } catch {
+        return false;
+    }
+    return (
+        normalisedHostname(probe) === host &&
+        probe.port === canonicalPort(pattern.scheme, literalPort) &&
+        (path === "" || probe.pathname === path)
+    );
+}
+
+function canonicalPort(scheme: string, port: string | null): string {
+    return port === null || port === SPECIAL_SCHEME_PORTS[scheme] ? "" : port;
+}
+
+function normalisedHostname(url: URL): string {
+    return url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
 }
 
 /** Splits raw entries into usable patterns and rejected ones; rejected entries are dropped, never widened. */
@@ -185,10 +227,6 @@ function matchHost(uriHost: string, pattern: HostPattern): boolean {
     return HOST_LABEL.test(uriHost.slice(0, dot)) && uriHost.slice(dot + 1) === pattern.suffix;
 }
 
-function defaultPort(scheme: string): string {
-    return scheme === "https" ? "443" : "80";
-}
-
 function matchPort(uriPort: string, pattern: RedirectPattern): boolean {
     if (pattern.port === "*") {
         return true;
@@ -198,8 +236,7 @@ function matchPort(uriPort: string, pattern: RedirectPattern): boolean {
     if (loopbackAnyPort) {
         return true;
     }
-    const fallback = defaultPort(pattern.scheme);
-    return (uriPort || fallback) === (pattern.port ?? fallback);
+    return uriPort === canonicalPort(pattern.scheme, pattern.port);
 }
 
 function matchPath(uriPath: string, patternPath: string): boolean {
@@ -227,7 +264,7 @@ export function matchesRedirectPattern(uri: string, pattern: RedirectPattern): b
         return false;
     }
     const scheme = candidate.protocol.replace(/:$/, "").toLowerCase();
-    const host = candidate.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const host = normalisedHostname(candidate);
     return (
         scheme === pattern.scheme &&
         matchHost(host, pattern.host) &&
