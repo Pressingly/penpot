@@ -33,8 +33,8 @@
 
   (:require
    [app.auth.mpass-token :as mpass-token]
+   [app.common.features :as cfeat]
    [app.common.logging :as l]
-   [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
    [app.http :as-alias http]
@@ -43,6 +43,7 @@
    [app.http.session :as session]
    [app.rpc.commands.auth :as auth]
    [app.rpc.commands.profile :as profile]
+   [app.rpc.commands.teams :as teams]
    [cuerdas.core :as str]
    [yetti.request :as yreq]
    [yetti.response :as yres]))
@@ -199,49 +200,36 @@
                       team-name]))
 
 (defn- get-or-create-system-bot!
-  "The shared team's owner, as the bundle's scripts/provision/penpot.clj
-  creates it: a provisioned profile nobody signs in as. The default
-  address is under .invalid, so no mPass identity can ever carry it."
-  [conn]
+  "The shared team's owner, as the bundle's provisioning creates it: a
+  profile nobody signs in as (no password, muted). The default address is
+  under .invalid, so no mPass identity can ever carry it."
+  [{:keys [::db/conn] :as cfg}]
   (let [email (or (some-> (cf/get :smb-system-bot-email) str/trim not-empty)
                   default-system-bot-email)]
-    (or (db/get* conn :profile {:email email})
-        (let [profile-id (uuid/next)]
-          (db/insert! conn :profile
-                      {:id         profile-id
-                       :email      email
-                       :fullname   "System Bot"
-                       :is-active  true
-                       :is-blocked false
-                       :is-demo    false
-                       :is-muted   true
-                       :props      (db/tjson {:system-bot true})})
-          (db/get conn :profile {:id profile-id})))))
+    (or (profile/get-profile-by-email conn email)
+        (auth/create-profile cfg {:email     email
+                                  :fullname  "System Bot"
+                                  :backend   "x-auth-request"
+                                  :is-active true
+                                  :is-muted  true
+                                  :props     {:system-bot true}}))))
 
 (defn- create-shared-team!
-  "The shared team named `team-name`, created when missing. A transaction
+  "The shared team named `team-name`, created when missing, the way Penpot
+  creates any team (its Drafts project, the bot as owner). A transaction
   advisory lock on the name makes two first sign-ins create one team."
-  [conn team-name]
+  [{:keys [::db/conn] :as cfg} team-name]
   (db/exec-one! conn ["SELECT pg_advisory_xact_lock(hashtext(?))"
                       (str "penpot:smb-shared-team:" team-name)])
   (or (find-shared-team conn team-name)
-      (let [bot     (get-or-create-system-bot! conn)
-            team-id (uuid/next)]
-        (db/insert! conn :team {:id team-id :name team-name :is-default false})
-        (db/insert! conn :team-profile-rel
-                    {:team-id    team-id
-                     :profile-id (:id bot)
-                     :is-owner   true
-                     :is-admin   true
-                     :can-edit   true})
-        (db/insert! conn :project
-                    {:id         (uuid/next)
-                     :team-id    team-id
-                     :name       "Drafts"
-                     :is-default true})
+      (let [bot  (get-or-create-system-bot! cfg)
+            team (teams/create-team cfg {:profile-id (:id bot)
+                                         :name       team-name
+                                         :features   (cfeat/get-enabled-features cf/flags)
+                                         :is-default false})]
         (l/inf :hint "x-auth-request: created the SMB shared team"
-               :team-id (str team-id))
-        {:id team-id})))
+               :team-id (str (:id team)))
+        team)))
 
 (defn- auto-join-team!
   "_auto_join_workspace: ensure a ``team_profile_rel`` row for
@@ -253,12 +241,12 @@
   :x-auth-request-create-shared-team is on, which creates it — no fallback to
   another team. Idempotent INSERT ON CONFLICT DO NOTHING."
 
-  [conn {:keys [id] :as _profile}]
+  [{:keys [::db/conn] :as cfg} {:keys [id] :as _profile}]
   (let [preferred (some-> (cf/get :smb-default-workspace-name) str/trim not-empty)]
     (when-not (str/blank? preferred)
       (when-let [team (or (find-shared-team conn preferred)
                           (when (contains? cf/flags :x-auth-request-create-shared-team)
-                            (create-shared-team! conn preferred)))]
+                            (create-shared-team! cfg preferred)))]
         (db/insert! conn :team-profile-rel
                     {:team-id    (:id team)
                      :profile-id id
@@ -295,7 +283,7 @@
                   ;; Never fail auth if join fails (e.g. quotas, constraints).
                   (when profile
                     (try
-                      (auto-join-team! conn profile)
+                      (auto-join-team! cfg profile)
                       (catch Throwable cause
                         (l/err :hint "x-auth-request: auto-join to shared team failed"
                                :profile-id (:id profile)
