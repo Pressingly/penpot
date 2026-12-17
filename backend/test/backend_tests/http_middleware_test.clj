@@ -566,6 +566,31 @@
     (assert-ignored (th/make-dummy-request {:headers {"x-auth-request-email" "victim@example.com"
                                                       "x-mpass-edge-secret" ""}}))))
 
+(t/deftest x-auth-request-topology-trust-authenticates-without-edge-secret
+  (binding [cf/config (-> cf/config
+                          (dissoc :mpass-edge-secret)
+                          (assoc :mpass-topology-trust true))]
+    (let [profile  (th/create-profile* 1 {:is-active true})
+          captured (volatile! nil)
+          handler  (#'app.http.auth-request/wrap-authz
+                    (fn [req] (vreset! captured req) {::yres/status 200})
+                    (make-xauth-cfg))
+          response (handler (th/make-dummy-request {:headers {"x-auth-request-email" (:email profile)}}))]
+      (t/is (= (:id profile) (::session/profile-id @captured)))
+      (t/is (contains? (::yres/cookies response) "auth-token")))))
+
+(t/deftest x-auth-request-topology-trust-does-not-override-a-usable-edge-secret
+  (binding [cf/config (assoc cf/config :mpass-topology-trust true)]
+    (assert-ignored (th/make-dummy-request {:headers {"x-auth-request-email" "victim@example.com"}}))
+    (assert-ignored (th/make-dummy-request {:headers {"x-auth-request-email" "victim@example.com"
+                                                      "x-mpass-edge-secret" (str test-edge-secret "x")}}))))
+
+(t/deftest x-auth-request-topology-trust-off-without-edge-secret-trusts-nothing
+  (binding [cf/config (-> cf/config
+                          (dissoc :mpass-edge-secret)
+                          (assoc :mpass-topology-trust false))]
+    (assert-ignored (th/make-dummy-request {:headers {"x-auth-request-email" "victim@example.com"}}))))
+
 (t/deftest x-auth-request-forged-header-does-not-rekey-existing-session
   (let [alice    (th/create-profile* 1 {:is-active true})
         bob      (th/create-profile* 2 {:is-active true})

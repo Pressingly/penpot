@@ -251,6 +251,7 @@
     [:smb-default-workspace-name {:optional true} :string]
     [:smb-corporate-id {:optional true} :string]
     [:mpass-edge-secret {:optional true} :string]
+    [:mpass-topology-trust {:optional true} ::sm/boolean]
     [:mpass-cognito-issuer-url {:optional true} :string]
     [:mpass-token-issuer-url {:optional true} :string]
     [:mpass-oidc-client-id {:optional true} :string]
