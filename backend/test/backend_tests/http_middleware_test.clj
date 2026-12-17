@@ -522,6 +522,38 @@
       (t/is (some #(not= (:team-id %) (:default-team-id profile)) rels)
             "profile should have a membership on the provisioned SMB (shared) team"))))
 
+;; The shared team, created on first sign-in when asked
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(t/deftest x-auth-request-create-shared-team-on-first-sign-in
+  (binding [cf/flags  (conj cf/flags :x-auth-request-auto-register :x-auth-request-create-shared-team)
+            cf/config (assoc cf/config :smb-default-workspace-name "Công ty Acme")]
+    (let [handler (#'app.http.auth-request/wrap-authz
+                   (fn [_] {::yres/status 200})
+                   (make-xauth-cfg))
+          _       (handler (edge-request {:headers {"x-auth-request-email" "first@example.com"}}))
+          _       (handler (edge-request {:headers {"x-auth-request-email" "second@example.com"}}))
+          teams   (db/query th/*pool* :team {:name "Công ty Acme" :is-default false})
+          team-id (:id (first teams))
+          rels    (db/query th/*pool* :team-profile-rel {:team-id team-id})
+          owners  (filter :is-owner rels)
+          bot     (first (db/query th/*pool* :profile {:id (:profile-id (first owners))}))]
+      (t/is (= 1 (count teams)))
+      ;; The system bot and both users.
+      (t/is (= 3 (count rels)))
+      (t/is (= 1 (count owners)))
+      (t/is (= "system-bot@penpot-smb.invalid" (:email bot)))
+      (t/is (= 1 (count (db/query th/*pool* :project {:team-id team-id :name "Drafts"})))))))
+
+(t/deftest x-auth-request-shared-team-is-not-created-without-the-flag
+  (binding [cf/flags  (conj cf/flags :x-auth-request-auto-register)
+            cf/config (assoc cf/config :smb-default-workspace-name "Nobody Provisioned Me")]
+    (let [handler (#'app.http.auth-request/wrap-authz
+                   (fn [_] {::yres/status 200})
+                   (make-xauth-cfg))]
+      (handler (edge-request {:headers {"x-auth-request-email" "first@example.com"}}))
+      (t/is (empty? (db/query th/*pool* :team {:name "Nobody Provisioned Me"}))))))
+
 ;; X-Auth-Request edge trust and corporate gate (FOSS-781)
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
