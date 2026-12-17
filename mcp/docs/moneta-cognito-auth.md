@@ -57,6 +57,7 @@ upstream `/mcp/stream?userToken=<JWE>` path effectively retires in this mode
 | Variable | Purpose |
 |---|---|
 | `COGNITO_USER_POOL_ID` | Enables Cognito mode (its presence is the switch). |
+| `OIDC_ISSUER_URL` | Issuer mode, in place of `COGNITO_USER_POOL_ID` (Moneta Fleet: the central sign-in broker). Discovery and JWKS from `<issuer>/.well-known/openid-configuration`; access tokens must carry `aud` = `OIDC_CLIENT_ID` and `token_use=access`, and the broker's `cognito:username` stands for Cognito's `username`. Public client (PKCE): `OIDC_CLIENT_SECRET` is refused and `MCP_JWT_SIGNING_KEY` is required. Must be https; both switches together are refused. |
 | `COGNITO_AWS_REGION` / `AWS_REGION` | Cognito region. |
 | `OIDC_CLIENT_ID` | Pre-registered Cognito app client (shared with the other MCPs). |
 | `OIDC_CLIENT_SECRET` | Optional — omit for public/PKCE clients. |

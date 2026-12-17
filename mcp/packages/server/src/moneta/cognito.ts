@@ -151,21 +151,34 @@ export class CognitoClient {
     }
 
     /**
-     * Validates an inbound Bearer as a Cognito **access** token: JWKS
-     * signature, issuer, token_use, and that it was issued to our app client.
-     * Throws on any failure; callers translate into an OAuth 401.
+     * Validates an inbound Bearer as an **access** token: JWKS signature,
+     * issuer, token_use, and that it was issued to our app client — Cognito's
+     * `client_id` claim, or in issuer mode the broker's `aud`. The broker's
+     * `cognito:username` is mapped to `username`, the claim Cognito's access
+     * tokens carry, so callers see one shape. Throws on any failure; callers
+     * translate into an OAuth 401.
      */
     async verifyAccessToken(token: string): Promise<JWTPayload> {
         const discovery = await this.discovery();
         if (!this.jwks) {
             this.jwks = createRemoteJWKSet(new URL(discovery.jwks_uri));
         }
-        const { payload } = await jwtVerify(token, this.jwks, { issuer: this.config.issuer });
+        const issuerMode = this.config.mode === "issuer";
+        const { payload } = await jwtVerify(token, this.jwks, {
+            issuer: this.config.issuer,
+            ...(issuerMode ? { audience: this.config.clientId } : {}),
+        });
         if (payload.token_use !== "access") {
-            throw new Error(`Expected a Cognito access token, got token_use=${String(payload.token_use)}`);
+            throw new Error(`Expected an access token, got token_use=${String(payload.token_use)}`);
         }
-        if (payload.client_id !== this.config.clientId) {
+        if (!issuerMode && payload.client_id !== this.config.clientId) {
             throw new Error("Access token was issued to a different client");
+        }
+        if (issuerMode && typeof payload.username !== "string") {
+            const brokerUsername = payload[COGNITO_USERNAME_CLAIM];
+            if (typeof brokerUsername === "string" && brokerUsername) {
+                return { ...payload, username: brokerUsername };
+            }
         }
         return payload;
     }
