@@ -250,6 +250,7 @@
     [:default-email-domain {:optional true} :string]
     [:smb-default-workspace-name {:optional true} :string]
     [:smb-corporate-id {:optional true} :string]
+    [:smb-system-bot-email {:optional true} :string]
     [:mpass-edge-secret {:optional true} :string]
     [:mpass-cognito-issuer-url {:optional true} :string]
     [:mpass-token-issuer-url {:optional true} :string]

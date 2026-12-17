@@ -23,11 +23,18 @@
   automatically creates a Penpot profile (with a default team) for email addresses
   that are not yet registered. After resolving a profile (new or existing), users
   with no membership in any non-default team are joined to the shared team matching
-  PENPOT_SMB_DEFAULT_WORKSPACE_NAME (team.name); no fallback to another team."
+  PENPOT_SMB_DEFAULT_WORKSPACE_NAME (team.name); no fallback to another team.
+
+  Optional: enable-x-auth-request-create-shared-team (parsed as
+  :x-auth-request-create-shared-team) creates that shared team on the first sign-in
+  that finds none, as the bundle's provisioning script does: owned by a system bot
+  profile (PENPOT_SMB_SYSTEM_BOT_EMAIL, default system-bot@penpot-smb.invalid), with
+  a default Drafts project. For deployments with no provisioning step."
 
   (:require
    [app.auth.mpass-token :as mpass-token]
    [app.common.logging :as l]
+   [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
    [app.http :as-alias http]
@@ -180,25 +187,78 @@
       :else
       reason)))
 
+(def ^:private default-system-bot-email "system-bot@penpot-smb.invalid")
+
+(defn- find-shared-team
+  [conn team-name]
+  (db/exec-one! conn ["SELECT id FROM team
+                        WHERE is_default = false
+                          AND deleted_at IS NULL
+                          AND name = ?
+                        LIMIT 1"
+                      team-name]))
+
+(defn- get-or-create-system-bot!
+  "The shared team's owner, as the bundle's scripts/provision/penpot.clj
+  creates it: a provisioned profile nobody signs in as. The default
+  address is under .invalid, so no mPass identity can ever carry it."
+  [conn]
+  (let [email (or (some-> (cf/get :smb-system-bot-email) str/trim not-empty)
+                  default-system-bot-email)]
+    (or (db/get* conn :profile {:email email})
+        (let [profile-id (uuid/next)]
+          (db/insert! conn :profile
+                      {:id         profile-id
+                       :email      email
+                       :fullname   "System Bot"
+                       :is-active  true
+                       :is-blocked false
+                       :is-demo    false
+                       :is-muted   true
+                       :props      (db/tjson {:system-bot true})})
+          (db/get conn :profile {:id profile-id})))))
+
+(defn- create-shared-team!
+  "The shared team named `team-name`, created when missing. A transaction
+  advisory lock on the name makes two first sign-ins create one team."
+  [conn team-name]
+  (db/exec-one! conn ["SELECT pg_advisory_xact_lock(hashtext(?))"
+                      (str "penpot:smb-shared-team:" team-name)])
+  (or (find-shared-team conn team-name)
+      (let [bot     (get-or-create-system-bot! conn)
+            team-id (uuid/next)]
+        (db/insert! conn :team {:id team-id :name team-name :is-default false})
+        (db/insert! conn :team-profile-rel
+                    {:team-id    team-id
+                     :profile-id (:id bot)
+                     :is-owner   true
+                     :is-admin   true
+                     :can-edit   true})
+        (db/insert! conn :project
+                    {:id         (uuid/next)
+                     :team-id    team-id
+                     :name       "Drafts"
+                     :is-default true})
+        (l/inf :hint "x-auth-request: created the SMB shared team"
+               :team-id (str team-id))
+        {:id team-id})))
+
 (defn- auto-join-team!
   "_auto_join_workspace: ensure a ``team_profile_rel`` row for
   the non-default team whose ``name`` matches PENPOT_SMB_DEFAULT_WORKSPACE_NAME
   (:smb-default-workspace-name). Runs even when the profile already belongs to another
   shared team (multi-team parity with Plane workspaces).
 
-  If config is unset or no such team exists, does nothing — no fallback. Idempotent
-  INSERT ON CONFLICT DO NOTHING."
+  If config is unset, does nothing. If no such team exists, does nothing unless
+  :x-auth-request-create-shared-team is on, which creates it — no fallback to
+  another team. Idempotent INSERT ON CONFLICT DO NOTHING."
 
   [conn {:keys [id] :as _profile}]
   (let [preferred (some-> (cf/get :smb-default-workspace-name) str/trim not-empty)]
     (when-not (str/blank? preferred)
-      (when-let [team (db/exec-one! conn
-                                    ["SELECT id FROM team
-                                      WHERE is_default = false
-                                        AND deleted_at IS NULL
-                                        AND name = ?
-                                      LIMIT 1"
-                                     preferred])]
+      (when-let [team (or (find-shared-team conn preferred)
+                          (when (contains? cf/flags :x-auth-request-create-shared-team)
+                            (create-shared-team! conn preferred)))]
         (db/insert! conn :team-profile-rel
                     {:team-id    (:id team)
                      :profile-id id
