@@ -8,6 +8,8 @@ import {
     edgeSecretProblem,
     monetaIdentityFromUpgrade,
     pluginUserToken,
+    TOPOLOGY_TRUST_ENV,
+    topologyTrustEnabled,
 } from "./moneta/bridge";
 
 const SECRET = "s3cr3t-edge-value-that-is-long-enough-0123";
@@ -118,4 +120,35 @@ test("outside Cognito mode the upstream ?userToken pairing is untouched", () => 
     delete process.env.COGNITO_USER_POOL_ID;
     assert.equal(pluginUserToken(edgeRequest(), "query-token", createEdgeGate(SECRET)), "query-token");
     assert.equal(pluginUserToken(upgradeRequest({}), null, createEdgeGate(undefined)), null);
+});
+
+test("topology trust accepts identity headers without a secret when none is configured", () => {
+    const request = upgradeRequest({ "x-auth-request-email": MPASS_ID });
+    assert.equal(monetaIdentityFromUpgrade(request, createEdgeGate(undefined, "true")), MPASS_ID);
+    assert.equal(monetaIdentityFromUpgrade(request, createEdgeGate("", " TRUE ")), MPASS_ID);
+});
+
+test("topology trust never overrides a usable secret", () => {
+    const missing = upgradeRequest({ "x-auth-request-email": MPASS_ID });
+    const wrong = upgradeRequest({ [EDGE_SECRET_HEADER]: `${SECRET}x`, "x-auth-request-email": MPASS_ID });
+    assert.equal(monetaIdentityFromUpgrade(missing, createEdgeGate(SECRET, "true")), null);
+    assert.equal(monetaIdentityFromUpgrade(wrong, createEdgeGate(SECRET, "true")), null);
+    assert.equal(monetaIdentityFromUpgrade(edgeRequest(), createEdgeGate(SECRET, "true")), MPASS_ID);
+});
+
+test("only the word true turns topology trust on", () => {
+    for (const value of [undefined, "", "1", "yes", "on", "false", "truee"]) {
+        assert.equal(topologyTrustEnabled(value), false, String(value));
+        const request = upgradeRequest({ "x-auth-request-email": MPASS_ID });
+        assert.equal(monetaIdentityFromUpgrade(request, createEdgeGate(undefined, value)), null);
+    }
+});
+
+test("topology trust still refuses ?userToken in Cognito mode", () => {
+    const request = upgradeRequest({});
+    assert.equal(pluginUserToken(request, "victim-mpass-id", createEdgeGate(undefined, "true")), null);
+});
+
+test("the topology trust variable is the backend's name", () => {
+    assert.equal(TOPOLOGY_TRUST_ENV, "PENPOT_MPASS_TOPOLOGY_TRUST");
 });

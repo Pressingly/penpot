@@ -19,7 +19,11 @@
  * can reach this port directly and set X-Auth-Request-* itself. Traefik's
  * SSO router therefore also sets X-Mpass-Edge-Secret to PENPOT_MPASS_EDGE_SECRET,
  * and the identity headers are trusted only when that header matches. An
- * unusable secret trusts nothing.
+ * unusable secret trusts nothing, unless PENPOT_MPASS_TOPOLOGY_TRUST=true:
+ * then, while no usable secret is configured, the headers are trusted on
+ * every upgrade, for deployments that inject no per-app edge header and whose
+ * network admits only the proxy (Moneta Fleet's NetworkPolicies). A usable
+ * secret is always checked, whatever the flag says.
  *
  * In Cognito mode the ?userToken= query parameter is never consulted: it is
  * caller-controlled, so accepting it would let a direct caller claim any
@@ -38,11 +42,14 @@ const logger = createLogger("moneta.bridge");
 export const EDGE_SECRET_ENV = "PENPOT_MPASS_EDGE_SECRET";
 export const EDGE_SECRET_HEADER = "x-mpass-edge-secret";
 export const MIN_EDGE_SECRET_LENGTH = 32;
+export const TOPOLOGY_TRUST_ENV = "PENPOT_MPASS_TOPOLOGY_TRUST";
 const PLACEHOLDER_PREFIX = "CHANGE_ME_";
 
 export interface EdgeGate {
     /** Why the configured secret is unusable, or null when it is usable. */
     readonly problem: string | null;
+    /** True when identity is trusted by network topology rather than by the secret. */
+    readonly topologyTrust?: boolean;
     isFromEdge(request: http.IncomingMessage): boolean;
 }
 
@@ -71,8 +78,16 @@ export function edgeSecretProblem(rawSecret: string | undefined): string | null 
     return null;
 }
 
-export function createEdgeGate(rawSecret: string | undefined): EdgeGate {
+/** Only the exact word `true` (case-insensitive, trimmed) turns topology trust on. */
+export function topologyTrustEnabled(rawFlag: string | undefined): boolean {
+    return rawFlag?.trim().toLowerCase() === "true";
+}
+
+export function createEdgeGate(rawSecret: string | undefined, rawTopologyTrust?: string): EdgeGate {
     const problem = edgeSecretProblem(rawSecret);
+    if (problem && topologyTrustEnabled(rawTopologyTrust)) {
+        return { problem: null, topologyTrust: true, isFromEdge: () => true };
+    }
     if (problem) {
         return { problem, isFromEdge: () => false };
     }
@@ -93,7 +108,13 @@ let processEdgeGate: EdgeGate | undefined;
  */
 export function edgeGate(): EdgeGate {
     if (!processEdgeGate) {
-        processEdgeGate = createEdgeGate(process.env[EDGE_SECRET_ENV]);
+        processEdgeGate = createEdgeGate(process.env[EDGE_SECRET_ENV], process.env[TOPOLOGY_TRUST_ENV]);
+        if (processEdgeGate.topologyTrust) {
+            logger.warn(
+                "%s is on and no edge secret is set; plugin bridge identity headers are trusted on every upgrade, so only the network may let the proxy in",
+                TOPOLOGY_TRUST_ENV
+            );
+        }
         if (processEdgeGate.problem) {
             logger.error(
                 "%s; plugin bridge identity headers will not be trusted and every plugin connection will be refused",

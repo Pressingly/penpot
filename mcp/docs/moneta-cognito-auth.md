@@ -67,6 +67,7 @@ upstream `/mcp/stream?userToken=<JWE>` path effectively retires in this mode
 | `MCP_JWT_SIGNING_KEY` | Storage-encryption key material when there is no client secret. |
 | `MCP_ENV` | `production` logs a warning when storage is in-memory. |
 | `PENPOT_MPASS_EDGE_SECRET` | Edge secret, at least 32 characters, equal to the `X-Mpass-Edge-Secret` value Traefik sets on the Penpot SSO router (the same value the Penpot backend reads). Unset, short or `CHANGE_ME_`: identity headers are never trusted and every plugin connection is refused. |
+| `PENPOT_MPASS_TOPOLOGY_TRUST` | `true` (only that word) trusts the identity headers without the edge secret while no usable secret is set, as the Penpot backend does with the same variable. For deployments that inject no per-app edge header and whose network admits only the proxy (Moneta Fleet's NetworkPolicies). A usable secret is always checked. |
 
 Valkey DB allocation: 11 = surfsense-mcp, 12 = plane-mcp, **13 = penpot-mcp**.
 

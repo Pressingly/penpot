@@ -12,7 +12,10 @@
   A request carrying an X-Auth-Request-Email header is treated as
   pre-authenticated only when it also carries PENPOT_MPASS_EDGE_SECRET in
   X-Mpass-Edge-Secret, which Traefik sets on the SSO router; otherwise the
-  identity headers are ignored. A Penpot session cookie is created on the
+  identity headers are ignored. Where no per-app edge header can be set,
+  PENPOT_MPASS_TOPOLOGY_TRUST=true trusts the identity headers without it,
+  but only while no usable edge secret is configured: the network must
+  then admit nothing but the proxy. A Penpot session cookie is created on the
   response so that the browser does not need to visit the login screen.
 
   With PENPOT_SMB_CORPORATE_ID set, the forwarded X-Auth-Request-Access-Token
@@ -80,6 +83,16 @@
   []
   (some-> (cf/get :mpass-edge-secret) str/trim))
 
+(defn- topology-trust?
+  "PENPOT_MPASS_TOPOLOGY_TRUST=true, for deployments whose network makes
+  the proxy the only way in and which inject no per-app edge header
+  (Moneta Fleet: a NetworkPolicy admits only the ingress controller,
+  which runs mPass ForwardAuth on every request). Honoured only while no
+  usable edge secret is configured: a usable secret is always checked."
+  []
+  (and (true? (cf/get :mpass-topology-trust))
+       (not (edge/usable-secret? (edge-secret)))))
+
 (defn- corporate-id
   "The configured SMB corporate id, or nil when unset or blank. A
   CHANGE_ME_ placeholder is returned as-is so the gate stays on and
@@ -113,6 +126,9 @@
   [request]
   (cond
     (edge/from-edge? request (edge-secret))
+    (yreq/get-header request "x-auth-request-email")
+
+    (topology-trust?)
     (yreq/get-header request "x-auth-request-email")
 
     (carries-identity-headers? request)
@@ -372,7 +388,11 @@
 
 (defn- report-misconfiguration!
   [verifier]
-  (when-not (edge/usable-secret? (edge-secret))
+  (when (topology-trust?)
+    (l/wrn :hint (str "x-auth-request: PENPOT_MPASS_TOPOLOGY_TRUST is on and no edge secret is set, "
+                      "identity headers are trusted on every request that reaches the backend; "
+                      "only the network may let the proxy in")))
+  (when-not (or (edge/usable-secret? (edge-secret)) (topology-trust?))
     (l/err :hint (str "x-auth-request: PENPOT_MPASS_EDGE_SECRET is unset, a CHANGE_ME_ placeholder "
                       "or shorter than " edge/min-secret-length " characters, mPass identity "
                       "headers will be ignored and SSO login is disabled")))
