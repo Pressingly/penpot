@@ -57,16 +57,18 @@ upstream `/mcp/stream?userToken=<JWE>` path effectively retires in this mode
 | Variable | Purpose |
 |---|---|
 | `COGNITO_USER_POOL_ID` | Enables Cognito mode (its presence is the switch). |
+| `OIDC_ISSUER_URL` | Issuer mode, in place of `COGNITO_USER_POOL_ID` (Moneta Fleet: the central sign-in broker). Discovery and JWKS from `<issuer>/.well-known/openid-configuration`; access tokens must carry `aud` = `OIDC_CLIENT_ID` and `token_use=access`, and the broker's `cognito:username` stands for Cognito's `username`. Public client (PKCE): `OIDC_CLIENT_SECRET` is refused and `MCP_JWT_SIGNING_KEY` is required. Must be https; both switches together are refused. |
 | `COGNITO_AWS_REGION` / `AWS_REGION` | Cognito region. |
 | `OIDC_CLIENT_ID` | Pre-registered Cognito app client (shared with the other MCPs). |
 | `OIDC_CLIENT_SECRET` | Optional — omit for public/PKCE clients. |
 | `MCP_BASE_URL` | Public URL of this server, e.g. `https://design-mcp.<domain>`. |
 | `MCP_ALLOWED_ORIGINS` | CSV CORS allow-list, or `*` (dev/Inspector). |
-| `MCP_ALLOWED_CLIENT_REDIRECT_URIS` | CSV allow-list for DCR redirect URIs; unset = allow all. |
+| `MCP_ALLOWED_CLIENT_REDIRECT_URIS` | CSV allow-list for DCR redirect URIs; unset or blank = allow all. Entries: `http://localhost:*/*` (any port), `https://claude.ai/*` (exact host, glob path), `https://*.example.com/cb` (exactly one extra DNS label: not `example.com`, `a.b.example.com` or `evil-example.com`). Any other `*` in a host (`*`, `*.com`, `app-*.example.com`), userinfo, a query or a fragment makes the entry invalid: it is logged at startup and matches nothing, and a list with no valid entry refuses every registration. Redirect URIs carrying a fragment are always refused. |
 | `MCP_OAUTH_STORAGE_URL` | `redis://valkey:6379/13` — encrypted OAuth state (AES-256-GCM, key HKDF-derived from `OIDC_CLIENT_SECRET` or `MCP_JWT_SIGNING_KEY`). Unset = in-memory. |
 | `MCP_JWT_SIGNING_KEY` | Storage-encryption key material when there is no client secret. |
 | `MCP_ENV` | `production` logs a warning when storage is in-memory. |
 | `PENPOT_MPASS_EDGE_SECRET` | Edge secret, at least 32 characters, equal to the `X-Mpass-Edge-Secret` value Traefik sets on the Penpot SSO router (the same value the Penpot backend reads). Unset, short or `CHANGE_ME_`: identity headers are never trusted and every plugin connection is refused. |
+| `PENPOT_MPASS_TOPOLOGY_TRUST` | `true` (only that word) trusts the identity headers without the edge secret while no usable secret is set, as the Penpot backend does with the same variable. For deployments that inject no per-app edge header and whose network admits only the proxy (Moneta Fleet's NetworkPolicies). A usable secret is always checked. |
 
 Valkey DB allocation: 11 = surfsense-mcp, 12 = plane-mcp, **13 = penpot-mcp**.
 

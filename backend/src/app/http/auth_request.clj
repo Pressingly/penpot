@@ -12,7 +12,10 @@
   A request carrying an X-Auth-Request-Email header is treated as
   pre-authenticated only when it also carries PENPOT_MPASS_EDGE_SECRET in
   X-Mpass-Edge-Secret, which Traefik sets on the SSO router; otherwise the
-  identity headers are ignored. A Penpot session cookie is created on the
+  identity headers are ignored. Where no per-app edge header can be set,
+  PENPOT_MPASS_TOPOLOGY_TRUST=true trusts the identity headers without it,
+  but only while no usable edge secret is configured: the network must
+  then admit nothing but the proxy. A Penpot session cookie is created on the
   response so that the browser does not need to visit the login screen.
 
   With PENPOT_SMB_CORPORATE_ID set, the forwarded X-Auth-Request-Access-Token
@@ -23,10 +26,17 @@
   automatically creates a Penpot profile (with a default team) for email addresses
   that are not yet registered. After resolving a profile (new or existing), users
   with no membership in any non-default team are joined to the shared team matching
-  PENPOT_SMB_DEFAULT_WORKSPACE_NAME (team.name); no fallback to another team."
+  PENPOT_SMB_DEFAULT_WORKSPACE_NAME (team.name); no fallback to another team.
+
+  Optional: enable-x-auth-request-create-shared-team (parsed as
+  :x-auth-request-create-shared-team) creates that shared team on the first sign-in
+  that finds none, as the bundle's provisioning script does: owned by a system bot
+  profile (PENPOT_SMB_SYSTEM_BOT_EMAIL, default system-bot@penpot-smb.invalid), with
+  a default Drafts project. For deployments with no provisioning step."
 
   (:require
    [app.auth.mpass-token :as mpass-token]
+   [app.common.features :as cfeat]
    [app.common.logging :as l]
    [app.config :as cf]
    [app.db :as db]
@@ -36,6 +46,7 @@
    [app.http.session :as session]
    [app.rpc.commands.auth :as auth]
    [app.rpc.commands.profile :as profile]
+   [app.rpc.commands.teams :as teams]
    [cuerdas.core :as str]
    [yetti.request :as yreq]
    [yetti.response :as yres]))
@@ -80,6 +91,16 @@
   []
   (some-> (cf/get :mpass-edge-secret) str/trim))
 
+(defn- topology-trust?
+  "PENPOT_MPASS_TOPOLOGY_TRUST=true, for deployments whose network makes
+  the proxy the only way in and which inject no per-app edge header
+  (Moneta Fleet: a NetworkPolicy admits only the ingress controller,
+  which runs mPass ForwardAuth on every request). Honoured only while no
+  usable edge secret is configured: a usable secret is always checked."
+  []
+  (and (true? (cf/get :mpass-topology-trust))
+       (not (edge/usable-secret? (edge-secret)))))
+
 (defn- corporate-id
   "The configured SMB corporate id, or nil when unset or blank. A
   CHANGE_ME_ placeholder is returned as-is so the gate stays on and
@@ -113,6 +134,9 @@
   [request]
   (cond
     (edge/from-edge? request (edge-secret))
+    (yreq/get-header request "x-auth-request-email")
+
+    (topology-trust?)
     (yreq/get-header request "x-auth-request-email")
 
     (carries-identity-headers? request)
@@ -180,25 +204,65 @@
       :else
       reason)))
 
+(def ^:private default-system-bot-email "system-bot@penpot-smb.invalid")
+
+(defn- find-shared-team
+  [conn team-name]
+  (db/exec-one! conn ["SELECT id FROM team
+                        WHERE is_default = false
+                          AND deleted_at IS NULL
+                          AND name = ?
+                        LIMIT 1"
+                      team-name]))
+
+(defn- get-or-create-system-bot!
+  "The shared team's owner, as the bundle's provisioning creates it: a
+  profile nobody signs in as (no password, muted). The default address is
+  under .invalid, so no mPass identity can ever carry it."
+  [{:keys [::db/conn] :as cfg}]
+  (let [email (or (some-> (cf/get :smb-system-bot-email) str/trim not-empty)
+                  default-system-bot-email)]
+    (or (profile/get-profile-by-email conn email)
+        (auth/create-profile cfg {:email     email
+                                  :fullname  "System Bot"
+                                  :backend   "x-auth-request"
+                                  :is-active true
+                                  :is-muted  true
+                                  :props     {:system-bot true}}))))
+
+(defn- create-shared-team!
+  "The shared team named `team-name`, created when missing, the way Penpot
+  creates any team (its Drafts project, the bot as owner). A transaction
+  advisory lock on the name makes two first sign-ins create one team."
+  [{:keys [::db/conn] :as cfg} team-name]
+  (db/exec-one! conn ["SELECT pg_advisory_xact_lock(hashtext(?))"
+                      (str "penpot:smb-shared-team:" team-name)])
+  (or (find-shared-team conn team-name)
+      (let [bot  (get-or-create-system-bot! cfg)
+            team (teams/create-team cfg {:profile-id (:id bot)
+                                         :name       team-name
+                                         :features   (cfeat/get-enabled-features cf/flags)
+                                         :is-default false})]
+        (l/inf :hint "x-auth-request: created the SMB shared team"
+               :team-id (str (:id team)))
+        team)))
+
 (defn- auto-join-team!
   "_auto_join_workspace: ensure a ``team_profile_rel`` row for
   the non-default team whose ``name`` matches PENPOT_SMB_DEFAULT_WORKSPACE_NAME
   (:smb-default-workspace-name). Runs even when the profile already belongs to another
   shared team (multi-team parity with Plane workspaces).
 
-  If config is unset or no such team exists, does nothing — no fallback. Idempotent
-  INSERT ON CONFLICT DO NOTHING."
+  If config is unset, does nothing. If no such team exists, does nothing unless
+  :x-auth-request-create-shared-team is on, which creates it — no fallback to
+  another team. Idempotent INSERT ON CONFLICT DO NOTHING."
 
-  [conn {:keys [id] :as _profile}]
+  [{:keys [::db/conn] :as cfg} {:keys [id] :as _profile}]
   (let [preferred (some-> (cf/get :smb-default-workspace-name) str/trim not-empty)]
     (when-not (str/blank? preferred)
-      (when-let [team (db/exec-one! conn
-                                    ["SELECT id FROM team
-                                      WHERE is_default = false
-                                        AND deleted_at IS NULL
-                                        AND name = ?
-                                      LIMIT 1"
-                                     preferred])]
+      (when-let [team (or (find-shared-team conn preferred)
+                          (when (contains? cf/flags :x-auth-request-create-shared-team)
+                            (create-shared-team! cfg preferred)))]
         (db/insert! conn :team-profile-rel
                     {:team-id    (:id team)
                      :profile-id id
@@ -235,7 +299,7 @@
                   ;; Never fail auth if join fails (e.g. quotas, constraints).
                   (when profile
                     (try
-                      (auto-join-team! conn profile)
+                      (auto-join-team! cfg profile)
                       (catch Throwable cause
                         (l/err :hint "x-auth-request: auto-join to shared team failed"
                                :profile-id (:id profile)
@@ -372,7 +436,11 @@
 
 (defn- report-misconfiguration!
   [verifier]
-  (when-not (edge/usable-secret? (edge-secret))
+  (when (topology-trust?)
+    (l/wrn :hint (str "x-auth-request: PENPOT_MPASS_TOPOLOGY_TRUST is on and no edge secret is set, "
+                      "identity headers are trusted on every request that reaches the backend; "
+                      "only the network may let the proxy in")))
+  (when-not (or (edge/usable-secret? (edge-secret)) (topology-trust?))
     (l/err :hint (str "x-auth-request: PENPOT_MPASS_EDGE_SECRET is unset, a CHANGE_ME_ placeholder "
                       "or shorter than " edge/min-secret-length " characters, mPass identity "
                       "headers will be ignored and SSO login is disabled")))
