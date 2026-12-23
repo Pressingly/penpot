@@ -12,7 +12,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
-   [app.http :as-alias http]
+   [app.http :as http]
    [app.http.access-token :as access-token]
    [app.http.auth-request]
    [app.http.errors :as http-errors]
@@ -1321,3 +1321,52 @@
           decoded (json/decode encoded :key-fn json/read-kebab-key)]
       (t/is (str/includes? encoded "invalid-storage-metadata"))
       (t/is (string? (:explain decoded))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; MCP OAUTH UNDER PROXY-HEADER AUTH
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(def ^:private mcp-oauth-endpoints
+  [[:get "/.well-known/oauth-authorization-server/api/mcp/oauth"]
+   [:get "/api/mcp/oauth/resource"]
+   [:get "/api/mcp/oauth/authorize"]
+   [:post "/api/mcp/oauth/register"]
+   [:post "/api/mcp/oauth/token"]
+   [:get "/api/mcp/oauth/request"]
+   [:post "/api/mcp/oauth/decision"]])
+
+(defn- router-handler-with-flags
+  [flags]
+  (binding [cf/flags flags]
+    (let [oauth  (ig/init-key :app.http.mcp-oauth/routes th/*system*)
+          router (ig/init-key :app.http/router
+                              (assoc th/*system* :app.http.mcp-oauth/routes oauth))]
+      (#'http/router-handler router))))
+
+(defn- login-cookie
+  [profile]
+  (let [session (session/create-session (::session/manager th/*system*)
+                                        {:profile-id (:id profile)})
+        token   (:token (#'session/assign-token th/*system* session))]
+    {(cf/get :auth-token-cookie-name) token}))
+
+(t/deftest mcp-oauth-routes-absent-under-proxy-header-auth
+  (let [alice   (th/create-profile* 1 {:is-active true})
+        bob     (th/create-profile* 2 {:is-active true})
+        handler (router-handler-with-flags (conj cf/flags :x-auth-request-headers))]
+    (doseq [[method path] mcp-oauth-endpoints]
+      (let [response (handler (edge-request {:method  method
+                                             :path    path
+                                             :cookies (login-cookie alice)
+                                             :headers {"x-auth-request-email" (:email bob)}}))]
+        (t/is (= 404 (::yres/status response)) (str method " " path))))))
+
+(t/deftest mcp-oauth-routes-mounted-without-proxy-header-auth
+  (let [handler (router-handler-with-flags (disj cf/flags :x-auth-request-headers))]
+    (doseq [[method path] mcp-oauth-endpoints]
+      (t/is (not= 404 (::yres/status (handler (th/make-dummy-request {:method method :path path}))))
+            (str method " " path)))
+    (t/is (= 200 (::yres/status (handler (th/make-dummy-request
+                                          {:path "/.well-known/oauth-authorization-server/api/mcp/oauth"})))))
+    (t/is (= 401 (::yres/status (handler (th/make-dummy-request
+                                          {:path "/api/mcp/oauth/request"})))))))
