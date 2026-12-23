@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { once } from "node:events";
 import { afterEach, beforeEach, test } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { PenpotMcpServer } from "./PenpotMcpServer";
 import { PenpotBackendClient } from "./PenpotBackendClient";
 
@@ -24,6 +25,8 @@ beforeEach(async () => {
     process.env.PENPOT_MCP_REPL_ENABLE = "false";
     delete process.env.PENPOT_MCP_REDIS_URI;
     delete process.env.PENPOT_MCP_BACKEND_URI;
+    delete process.env.COGNITO_USER_POOL_ID;
+    delete process.env.OIDC_ISSUER_URL;
     requests = [];
     responseStatus = 200;
     backend = createServer(async (req, res) => {
@@ -124,6 +127,38 @@ for (const multiUser of [false, true]) {
         assert.equal(requests.length, 0);
     });
 }
+
+/**
+ * Lists the tool names without `start()`, which would install the Moneta OAuth gate.
+ */
+async function registeredToolNames(multiUser: boolean): Promise<string[]> {
+    server = new PenpotMcpServer(multiUser);
+    const mcpServer = (
+        server as unknown as { createMcpServer(): { connect(t: unknown): Promise<void> } }
+    ).createMcpServer();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: "feedback-test", version: "1" });
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+    return (await client.listTools()).tools.map((tool) => tool.name);
+}
+
+for (const [variable, value] of [
+    ["COGNITO_USER_POOL_ID", "ap-southeast-1_test"],
+    ["OIDC_ISSUER_URL", "https://auth.example.com/"],
+]) {
+    test(`feedback is absent under the Moneta gate even with a backend URI (${variable})`, async () => {
+        process.env.PENPOT_MCP_BACKEND_URI = backendUri;
+        process.env[variable] = value;
+        const names = await registeredToolNames(true);
+        assert.ok(names.includes("execute_code"));
+        assert.ok(!names.includes("submit_feedback"));
+    });
+}
+
+test("feedback is listed without the Moneta gate when a backend URI is set", async () => {
+    process.env.PENPOT_MCP_BACKEND_URI = backendUri;
+    assert.ok((await registeredToolNames(true)).includes("submit_feedback"));
+});
 
 test("blank backend URI does not enable feedback", async () => {
     process.env.PENPOT_MCP_BACKEND_URI = "  ";

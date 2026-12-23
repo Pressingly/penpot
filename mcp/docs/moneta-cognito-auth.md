@@ -52,6 +52,10 @@ upstream `/mcp/stream?userToken=<JWE>` path effectively retires in this mode
 (requests without a Bearer get 401); MCP clients use
 `https://design-mcp.<domain>/mcp` instead of the URL shown in Penpot's UI.
 
+`submit_feedback` is never registered in this mode, even with
+`PENPOT_MCP_BACKEND_URI` set: the userToken is the mPass identity, not a
+Penpot access token, so every submission would get a 401 from the backend.
+
 ## Environment
 
 | Variable | Purpose |

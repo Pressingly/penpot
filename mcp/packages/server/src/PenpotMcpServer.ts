@@ -290,7 +290,8 @@ export class PenpotMcpServer {
             toolInstances.push(new ImportImageTool(this));
         }
         const backendUri = process.env.PENPOT_MCP_BACKEND_URI?.trim();
-        if (backendUri) {
+        // Under the Moneta gate the userToken is the mPass identity, not a Penpot access token: the backend would 401.
+        if (backendUri && !monetaAuthEnabled()) {
             toolInstances.push(new SubmitFeedbackTool(this, new PenpotBackendClient(backendUri)));
         }
         if (shouldRegisterDeveloperTools(this.isDevEnv(), this.isMultiUserMode())) {
