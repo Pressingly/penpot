@@ -332,10 +332,14 @@
                      [{:compile (constantly wrap-errors)} [mw/restrict-methods]])
    :allowed-methods (cond-> #{method} public? (conj :options))})
 
+(defn- proxy-header-auth?
+  []
+  (contains? cf/flags :x-auth-request-headers))
+
 ;; OAuth endpoints parse forms and emit snake_case JSON independently of RPC
 ;; middleware. Only the approval UI endpoints require a Penpot login session.
-(defmethod ig/init-key ::routes
-  [_ cfg]
+(defn- oauth-routes
+  [cfg]
   [""
    ["/.well-known/oauth-authorization-server/api/mcp/oauth"
     (endpoint cfg (fn [_ _] (response (authorization-metadata))) :get true)]
@@ -351,3 +355,10 @@
                       [session/authz cfg]]}
      ["/request" (endpoint cfg approval-request :get false)]
      ["/decision" (endpoint cfg decision :post false)]]]])
+
+;; Under mPass proxy-header auth the approval endpoints would trust the Penpot
+;; session cookie alone, which can still belong to the previous mPass user, and
+;; MCP clients there sign in through Cognito instead. Mount nothing.
+(defmethod ig/init-key ::routes
+  [_ cfg]
+  (if (proxy-header-auth?) [] (oauth-routes cfg)))
