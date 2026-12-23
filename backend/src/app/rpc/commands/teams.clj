@@ -34,6 +34,7 @@
    [app.rpc.permissions :as perms]
    [app.rpc.quotes :as quotes]
    [app.setup :as-alias setup]
+   [app.smb :as smb]
    [app.storage :as sto]
    [app.util.services :as sv]
    [clojure.set :as set]))
@@ -548,6 +549,7 @@
    ::doc/changes [["2.19" "The optional :id param is rejected with a params-validation error; the server always generates the identifier"]]
    ::sm/params schema:create-team}
   [cfg {:keys [::rpc/profile-id organization-id] :as params}]
+  (smb/check-team-creation-allowed!)
 
   (quotes/check! cfg {::quotes/id ::quotes/teams-per-profile
                       ::quotes/profile-id profile-id})

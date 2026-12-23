@@ -31,6 +31,7 @@
    [app.rpc.helpers :as rph]
    [app.rpc.quotes :as quotes]
    [app.setup :as-alias setup]
+   [app.smb :as smb]
    [app.tokens :as tokens]
    [app.util.services :as sv]
    [cuerdas.core :as str]))
@@ -584,6 +585,7 @@
    ::sm/params schema:create-team-with-invitations
    ::db/transaction true}
   [{:keys [::db/conn] :as cfg} {:keys [::rpc/profile-id emails role name] :as params}]
+  (smb/check-team-creation-allowed!)
   (let [features (-> (cfeat/get-enabled-features cf/flags)
                      (cfeat/check-client-features! (:features params)))
 
