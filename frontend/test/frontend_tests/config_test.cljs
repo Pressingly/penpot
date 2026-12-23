@@ -34,6 +34,6 @@
   (t/testing "in devenv, the user's disable-admin-console is idempotent"
     (t/is (not (contains? (flags/parse flags/default (apply-devenv-defaults true [:disable-admin-console]))
                           :admin-console))))
-  (t/testing "outside devenv, no default is injected and the flags defaults apply"
-    (t/is (contains? (flags/parse flags/default (apply-devenv-defaults false []))
-                     :admin-console))))
+  (t/testing "outside devenv, no default is injected and the fork keeps the admin-console off"
+    (t/is (not (contains? (flags/parse flags/default (apply-devenv-defaults false []))
+                          :admin-console)))))
