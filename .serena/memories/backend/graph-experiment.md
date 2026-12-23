@@ -451,7 +451,7 @@
 
 - `:graph` is defined in `common/src/app/common/flags.cljc`.
 - The flag is off by default.
-- `com.ladybugdb/lbug` version `0.20.4` is a backend dependency.
+- `com.ladybugdb/lbug` version `0.22.3` is a backend dependency.
 - `org.apache.arrow/arrow-memory-netty` version `19.0.0` supports Arrow `RootAllocator`.
 - The JVM uses `--enable-native-access=ALL-UNNAMED`.
 - The JVM uses `--add-opens=java.base/java.nio=ALL-UNNAMED`.
@@ -624,10 +624,9 @@
 
 ## Development Commands
 
-- Run backend commands from the `backend/` directory.
-- Run focused parity tests with `clojure -M:dev:test --focus backend-tests.graph-sync-parity-test`.
-- Run focused binder tests with `clojure -M:dev:test --focus backend-tests.graph-binder-gate-test`.
-- Run the backend test suite with `clojure -M:dev:test`.
-- Examine Clojure formatting with `pnpm run check-fmt:clj`.
-- Run backend Clojure lint with `pnpm run lint:clj`.
+- Run managed backend tests and `scripts/ci` from the repository root; the manager runs the test command in `backend/`. See `mem:backend/testing` for prerequisites, named reuse and concurrency limits.
+- Run focused parity tests with `./scripts/test-postgres run -- clojure -M:dev:test --focus backend-tests.graph-sync-parity-test`.
+- Run focused binder tests with `./scripts/test-postgres run -- clojure -M:dev:test --focus backend-tests.graph-binder-gate-test`.
+- At plan completion, run the full backend test suite from the repository root with `./scripts/ci backend --test --isolated`; during implementation, use the focused tests above unless the user explicitly requests the full suite.
+- From `backend/`, examine Clojure formatting with `pnpm run check-fmt:clj` and run backend Clojure lint with `pnpm run lint:clj`.
 - Write test output to a file before reading or filtering it.

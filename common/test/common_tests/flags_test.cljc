@@ -17,3 +17,8 @@
 
 (t/deftest disable-admin-console-flag-keeps-it-off
   (t/is (not (contains? (flags/parse flags/default [:disable-admin-console]) :admin-console))))
+
+(t/deftest audit-log-gc-default-can-be-disabled
+  (t/is (contains? (flags/parse flags/default) :audit-log-gc))
+  (t/is (not (contains? (flags/parse flags/default [:disable-audit-log-gc])
+                        :audit-log-gc))))

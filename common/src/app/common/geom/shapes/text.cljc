@@ -9,7 +9,34 @@
    [app.common.data.macros :as dm]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes.common :as gco]
-   [app.common.geom.shapes.transforms :as gtr]))
+   [app.common.geom.shapes.transforms :as gtr]
+   [app.common.math :as mth]
+   [app.common.types.shape.layout :as ctl]))
+
+(defn grows-width?
+  "True when the text content sets the width: only :auto-width, and only
+  when the width does not fill its layout parent."
+  [{:keys [grow-type] :as shape}]
+  (and (= :auto-width grow-type)
+       (not (ctl/fill-width? shape))))
+
+(defn grows-height?
+  "True when the text content sets the height: both auto-grow types, and
+  only when the height does not fill its layout parent."
+  [{:keys [grow-type] :as shape}]
+  (and (contains? #{:auto-width :auto-height} grow-type)
+       (not (ctl/fill-height? shape))))
+
+(defn text-size-drifted?
+  "True when a measured auto-grow size is off the stored one by more than
+  `tolerance` on an axis that grows (see `grows-width?` and
+  `grows-height?`). Other axes never drift."
+  [{:keys [width height] :as shape} new-width new-height tolerance]
+  (boolean
+   (or (and (grows-width? shape)
+            (not (mth/close? width new-width tolerance)))
+       (and (grows-height? shape)
+            (not (mth/close? height new-height tolerance))))))
 
 (defn position-data->rect
   [{:keys [x y width height]}]

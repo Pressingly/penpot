@@ -21,7 +21,7 @@ set +e
 set -e
 popd
 
-pnpm -r --filter "!mcp-plugin" install;
+pnpm -r --filter "!mcp-plugin" --filter "!mcp-browser-extension" install;
 pnpm -r --filter "mcp-server" run build;
 
 # Normalize cpSync output modes before cp -a propagates them. On macOS Docker Desktop, Node's fs.cpSync writes a gRPC-FUSE xattr with mode 200 that cp -a turns into a real host mode 200 (unreadable). chmod here while host mode is still 644 fixes both layers.
@@ -45,7 +45,10 @@ delete pkg.dependencies["penpot-mcp"];
 fs.writeFileSync("./dist/package.json", JSON.stringify(pkg, null, 4) + "\n");
 ';
 
-touch ./dist/pnpm-workspace.yaml;
+# The standalone install needs the workspace policies (minimumReleaseAgeExclude,
+# allowBuilds, overrides); storeDir and packages point to dev-only paths.
+awk '/^storeDir:/ {next} /^packages:/ {skip=1; next} skip && /^[^[:space:]-]/ {skip=0} !skip' \
+    pnpm-workspace.yaml > ./dist/pnpm-workspace.yaml;
 
 cat <<EOF | tee ./dist/setup
 #!/usr/bin/env bash

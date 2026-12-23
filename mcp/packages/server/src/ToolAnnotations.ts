@@ -12,6 +12,7 @@ const ANNOTATIONS_BY_TOOL_NAME: Readonly<Record<string, ToolAnnotations>> = {
     read_taiga_issue: READ_ONLY,
     import_image: ADDITIVE_WRITE,
     import_penpot_file: ADDITIVE_WRITE,
+    submit_feedback: ADDITIVE_WRITE,
     execute_code: DESTRUCTIVE_WRITE,
     cljs_repl: DESTRUCTIVE_WRITE,
 };

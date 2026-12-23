@@ -1,6 +1,10 @@
 import type { Context, Theme } from '@penpot/plugin-types';
 
-import { prepareUrl, loadManifestCode } from './parse-manifest.js';
+import {
+  prepareUrl,
+  loadManifestCode,
+  withResourceCacheBust,
+} from './parse-manifest.js';
 import { Manifest } from './models/manifest.model.js';
 import { PluginModalElement } from './modal/plugin-modal.js';
 import { openUIApi } from './api/openUI.api.js';
@@ -14,12 +18,14 @@ export async function createPluginManager(
   manifest: Manifest,
   onCloseCallback: () => void,
   onReloadModal: (code: string) => void,
+  signal?: AbortSignal,
 ) {
-  let code = await loadManifestCode(manifest);
+  let code = '';
 
   let loaded = false;
   let destroyed = false;
   let modal: PluginModalElement | null = null;
+  let stableModalUrl: string | null = null;
   let uiMessagesCallbacks: ((message: unknown) => void)[] = [];
   const timeouts = new Set<ReturnType<typeof setTimeout>>();
   const intervals = new Set<ReturnType<typeof setInterval>>();
@@ -40,11 +46,10 @@ export async function createPluginManager(
     modal?.setTheme(theme);
   });
 
-  const listenerId: symbol = context.addListener('finish', () => {
-    closePlugin();
-
-    context?.removeListener(listenerId);
+  const listenerId = context.addListener('finish', () => {
+    if (manifest.scope !== 'global') closePlugin();
   });
+  const logoutId = context.addListener('logout', () => closePlugin());
 
   let listeners: symbol[] = [];
 
@@ -60,7 +65,12 @@ export async function createPluginManager(
   };
 
   const closePlugin = () => {
+    if (destroyed) return;
+    destroyed = true;
+    signal?.removeEventListener('abort', closePlugin);
     removeAllEventListeners();
+    destroyListener(listenerId);
+    destroyListener(logoutId);
 
     timeouts.forEach(clearTimeout);
     timeouts.clear();
@@ -72,9 +82,8 @@ export async function createPluginManager(
       modal.removeEventListener('close', closePlugin);
       modal.remove();
       modal = null;
+      stableModalUrl = null;
     }
-
-    destroyed = true;
 
     onCloseCallback();
   };
@@ -97,19 +106,20 @@ export async function createPluginManager(
     const modalUrl = prepareUrl(manifest, url, { theme });
     validateUIUrl(modalUrl, manifest.host);
 
-    if (modal?.getAttribute('iframe-src') === modalUrl) {
+    if (modal && stableModalUrl === modalUrl) {
       return;
     }
 
     modal = openUIApi(
       name,
-      modalUrl,
+      withResourceCacheBust(modalUrl),
       theme,
       options,
       allowDownloads,
       allowClipboardRead,
       allowClipboardWrite,
     );
+    stableModalUrl = modalUrl;
 
     modal.setTheme(theme);
 
@@ -147,7 +157,24 @@ export async function createPluginManager(
     context.removeListener(listenerId);
   };
 
+  signal?.addEventListener('abort', closePlugin, { once: true });
+  try {
+    if (signal?.aborted) {
+      closePlugin();
+    } else {
+      code = await loadManifestCode(manifest);
+    }
+  } catch (error) {
+    if (!destroyed) {
+      closePlugin();
+      throw error;
+    }
+  }
+
   return {
+    get destroyed() {
+      return destroyed;
+    },
     close: closePlugin,
     destroyListener,
     openModal,
