@@ -10,6 +10,7 @@
    [app.common.features :as cfeat]
    [app.common.files.repair :as cfr]
    [app.common.files.validate :as cfv]
+   [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
    [app.common.test-helpers.ids-map :as thi]
@@ -18,6 +19,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.fdata :as fdata]
    [app.features.file-snapshots :as fsnap]
    [app.metrics :as mtx]
    [app.msgbus :as mbus]
@@ -199,6 +201,21 @@
         (t/is (= :referential-integrity (:code (ex-data (:error out)))))
         (t/is (= (:revn before) (:revn after)))))))
 
+(t/deftest rejects-deleting-the-page-root
+  ;; A client that deletes the root shape of a page would empty the page
+  ;; and leave it unusable: the save is rejected and nothing is stored
+  (with-repair-flags
+    (fn []
+      (let [{:keys [profile file-id page-id shape-a shape-b revn]} (setup-file)
+            out     (update-file (:id profile) file-id revn
+                                 [{:type :del-obj :page-id page-id :id uuid/zero}])
+            stored  (stored-file file-id)
+            objects (get-in stored [:data :pages-index page-id :objects])]
+        (t/is (not (th/success? out)))
+        (t/is (= :referential-integrity (:code (ex-data (:error out)))))
+        (t/is (= revn (:revn stored)))
+        (t/is (= [shape-a shape-b] (get-in objects [uuid/zero :shapes])))))))
+
 (t/deftest skip-validate-does-not-repair
   (with-repair-flags
     (fn []
@@ -249,12 +266,38 @@
             page-id (thi/id :page1)
             changes [(set-attr page-id (thi/id :other) :name "renamed")]
             cfg     {::files-update/validation-timings (atom {})}
-            result  (with-redefs [bfc/get-resolved-file-libraries (fn [_ _] {})]
-                      (@#'files-update/process-changes-and-validate cfg file changes nil))
+            result  (binding [pmap/*tracked* (pmap/create-tracked)]
+                      (with-redefs [bfc/get-resolved-file-libraries (fn [_ _] {})]
+                        (@#'files-update/process-changes-and-validate cfg file changes nil nil)))
             stored  result]
         (t/is (some? (::files-update/repair stored)))
         (t/is (nil? (cfv/validate-file stored {})))
         (t/is (nil? (get-in stored [:data :components (thi/id :component1) :objects])))))))
+
+(t/deftest repair-on-copy-page-keeps-copy-of-lost-main
+  (thi/reset-idmap!)
+  (with-repair-flags
+    (fn []
+      (let [file    (-> (thf/sample-file :file1 :page-label :page1)
+                        (assoc :revn 0)
+                        (tho/add-simple-component :component1 :root1 :child1)
+                        (thf/add-sample-page :page2)
+                        (thc/instantiate-component :component1 :copy1)
+                        (thc/update-component :component1 :main-instance-id (uuid/next)))
+            page-id (thi/id :page2)
+            changes [(set-attr page-id (thi/id :copy1) :name "renamed")]
+            cfg     {::files-update/validation-timings (atom {})}
+            stored  (binding [pmap/*tracked* (pmap/create-tracked)]
+                      (with-redefs [bfc/get-resolved-file-libraries (fn [_ _] {})]
+                        (@#'files-update/process-changes-and-validate cfg file changes nil nil)))
+            copy1   (get-in stored [:data :pages-index page-id :objects (thi/id :copy1)])]
+        (t/is (some? (::files-update/repair stored)))
+        (t/is (nil? (cfv/validate-file stored {})))
+        (t/is (= (thi/id :root1)
+                 (get-in stored [:data :components (thi/id :component1) :main-instance-id])))
+        (t/is (= "renamed" (:name copy1)))
+        (t/is (= (thi/id :root1) (:shape-ref copy1)))
+        (t/is (= (thi/id :component1) (:component-id copy1)))))))
 
 (t/deftest repair-records-timings-with-schema-validation
   (thi/reset-idmap!)
@@ -267,8 +310,9 @@
             changes [(set-attr (thi/id :page1) (thi/id :shape1) :name "renamed")]
             timings (atom {})
             cfg     {::files-update/validation-timings timings}
-            result  (with-redefs [bfc/get-resolved-file-libraries (fn [_ _] {})]
-                      (@#'files-update/process-changes-and-validate cfg file changes nil))]
+            result  (binding [pmap/*tracked* (pmap/create-tracked)]
+                      (with-redefs [bfc/get-resolved-file-libraries (fn [_ _] {})]
+                        (@#'files-update/process-changes-and-validate cfg file changes nil nil)))]
         (t/is (some? (::files-update/repair result)))
         (t/is (number? (:repair-ms @timings)))
         (t/is (number? (:reprocess-changes-ms @timings)))
@@ -281,13 +325,15 @@
             broken (break-frame ctx)
             calls  (atom 0)
             before (repair-count :unrepaired)
-            out    (with-redefs [cfr/repair-file (fn [_ _ _]
-                                                   (swap! calls inc)
-                                                   [])]
+            out    (with-redefs [cfr/repair-error (fn [_ _ _ _]
+                                                    (swap! calls inc)
+                                                    {:redo-changes []})]
                      (update-file (:id profile) file-id (:revn broken)
                                   [(set-attr page-id shape-b :name "renamed")]))]
         (t/is (not (th/success? out)))
         (t/is (= :referential-integrity (:code (ex-data (:error out)))))
+        ;; `calls` counts repairs, one per error; `break-frame` yields a
+        ;; single error, so one call means one pass.
         (t/is (= 1 @calls))
         (t/is (= 1.0 (- (repair-count :unrepaired) before)))))))
 
@@ -318,6 +364,10 @@
         (t/is (= 2 (count new)))
         (t/is (= (inc n) (:revn (first new))))
         (t/is (= files-update/repair-session-id (:session-id (first new))))
+        ;; the repair is a revision like the save: no features, a changes blob
+        (t/is (= 2 (:kind (first new))))
+        (t/is (nil? (:features (first new))))
+        (t/is (some? (:changes (first new))))
         (t/is (some? (:deleted-at (first new))))
         (t/is (= (:created-at (first new)) (:updated-at (first new))))
         (t/is (= (+ n 2) (:revn (second new))))
@@ -431,3 +481,42 @@
         (t/is (nil? (cfv/validate-file stored {})))
         (t/is (= "renamed"
                  (get-in stored [:data :pages-index page-id :objects shape-b :name])))))))
+
+(defn- damage-page-objects
+  "Apply `f` to the objects of the stored page, bypassing the change
+  pipeline: no change can build a page without a valid root."
+  [file-id page-id f]
+  (db/tx-run! th/*system*
+              (fn [cfg]
+                (fdata/with-tracked-pointers cfg
+                  (bfc/update-file! cfg
+                                    (-> (bfc/get-file cfg file-id)
+                                        (update-in [:data :pages-index page-id :objects] f)))))))
+
+(defn- check-repairs-damaged-root
+  [damage-objects]
+  (with-full-repair-flags
+    (fn []
+      (let [{:keys [profile file-id page-id shape-a shape-b]} (setup-file)
+            _      (damage-page-objects file-id page-id damage-objects)
+            broken (stored-file file-id)
+            before (repair-count :repaired)
+            out    (update-file (:id profile) file-id (:revn broken)
+                                [(set-attr page-id shape-b :name "renamed")])
+            stored (stored-file file-id)
+            root   (get-in stored [:data :pages-index page-id :objects uuid/zero])]
+        (t/is (= [:root-not-found] (mapv :code (cfv/validate-file broken {}))))
+        (t/is (th/success? out))
+        (t/is (nil? (cfv/validate-file stored {})))
+        (t/is (= #{shape-a shape-b} (set (:shapes root))))
+        (t/is (= "renamed"
+                 (get-in stored [:data :pages-index page-id :objects shape-b :name])))
+        (t/is (= 1.0 (- (repair-count :repaired) before)))))))
+
+(t/deftest repairs-page-without-root
+  (check-repairs-damaged-root #(dissoc % uuid/zero)))
+
+(t/deftest repairs-page-with-stub-root
+  (check-repairs-damaged-root
+   (fn [objects]
+     (assoc objects uuid/zero {:shapes [(last (:shapes (get objects uuid/zero)))]}))))

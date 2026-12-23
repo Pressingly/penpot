@@ -5,7 +5,6 @@ use crate::{
     utils::Browser,
 };
 
-use core::f32;
 use macros::ToJs;
 use skia_safe::textlayout::{RectHeightStyle, RectWidthStyle};
 use skia_safe::{
@@ -45,7 +44,11 @@ pub fn modifier_changes_text_layout(base: &Shape, modifier: &Matrix) -> bool {
     let before = oriented_container_bounds(base);
     let after = before.transform(modifier);
     match text_content.grow_type() {
-        GrowType::AutoWidth => !crate::math::is_close_to(before.height(), after.height()),
+        GrowType::AutoWidth => {
+            !crate::math::is_close_to(before.height(), after.height())
+                || (text_content.fill_width
+                    && !crate::math::is_close_to(before.width(), after.width()))
+        }
         GrowType::AutoHeight | GrowType::Fixed => {
             !crate::math::is_close_to(before.width(), after.width())
         }
@@ -421,10 +424,16 @@ pub struct TextContent {
     content_version: u64,
     layout_version: u64,
     layout_width: Option<f32>,
+    /// The parent layout sizes the width with Fill: auto-width lines are laid
+    /// out at the box width, so alignment and direction act inside the box.
+    fill_width: bool,
     /// Canvas origin used when absolute fill shaders (image/gradient) were baked
     /// into cached Skia paragraphs. Kept across move clones so paint can
     /// translate glyphs + shaders together. See `cached_layout_paint_offset`.
     layout_paint_origin: Option<Point>,
+    /// Box size the gradient and image shaders were built for. They are relative
+    /// to the whole box, so a new size must rebuild them.
+    layout_paint_size: Option<(f32, f32)>,
 }
 
 impl PartialEq for TextContent {
@@ -448,7 +457,9 @@ impl TextContent {
             content_version: 0,
             layout_version: 0,
             layout_width: None,
+            fill_width: false,
             layout_paint_origin: None,
+            layout_paint_size: None,
         }
     }
 
@@ -464,7 +475,9 @@ impl TextContent {
             content_version: 0,
             layout_version: 0,
             layout_width: None,
+            fill_width: self.fill_width,
             layout_paint_origin: None,
+            layout_paint_size: None,
         }
     }
 
@@ -567,6 +580,33 @@ impl TextContent {
             self.grow_type = grow_type;
             self.content_version = self.content_version.wrapping_add(1);
         }
+    }
+
+    pub fn set_fill_width(&mut self, fill_width: bool) {
+        if self.fill_width != fill_width {
+            self.fill_width = fill_width;
+            self.content_version = self.content_version.wrapping_add(1);
+        }
+    }
+
+    /// Width auto-width lines are laid out at in a box of `box_width`.
+    fn auto_width_line_width(&self, content_width: f32, box_width: f32) -> f32 {
+        if self.fill_width {
+            content_width.max(box_width)
+        } else {
+            content_width
+        }
+    }
+
+    /// True when the cached auto-width layout was built for a box of `box_width`.
+    fn auto_width_layout_matches(&self, box_width: f32) -> bool {
+        if !self.fill_width {
+            return true;
+        }
+        let content_width = self.size.width - PARAGRAPH_SET_MARGIN_RIGHT;
+        let line_width = self.auto_width_line_width(content_width, box_width);
+        self.layout_width
+            .is_some_and(|w| (w - line_width).abs() < f32::EPSILON)
     }
 
     /// Compute a tight text rect from laid-out Skia paragraphs using glyph
@@ -724,13 +764,14 @@ impl TextContent {
         let x = selrect.x();
         let mut y = selrect.y();
 
-        let width = if self.grow_type() == GrowType::AutoWidth {
-            self.size.width
+        let auto_width = self.grow_type() == GrowType::AutoWidth;
+        let width = if auto_width {
+            self.get_width(selrect.width())
         } else {
             selrect.width()
         };
 
-        let height = if self.size.width.round() != width.round() {
+        let height = if !auto_width && self.size.width.round() != width.round() {
             self.get_height(width)
         } else {
             self.size.height
@@ -879,18 +920,18 @@ impl TextContent {
     }
 
     /// Opaque black glyphs only for spans whose fill at `layer_from_bottom` is
-    /// the given image — used as an SVG `<clipPath>` for linked image fills.
+    /// `image_fill` — used as an SVG `<clipPath>` for linked image fills.
     pub fn paragraph_builder_group_opaque_for_image_layer(
         &self,
         layer_from_bottom: usize,
-        image_id: Uuid,
+        image_fill: &shapes::ImageFill,
     ) -> Vec<ParagraphBuilderGroup> {
         self.paragraph_builders(
             None,
             false,
             None,
             None,
-            Some((layer_from_bottom, image_id)),
+            Some((layer_from_bottom, image_fill)),
             None,
         )
     }
@@ -901,7 +942,7 @@ impl TextContent {
         opaque: bool,
         align_override: Option<skia::textlayout::TextAlign>,
         fill_layer: Option<usize>,
-        opaque_image_layer: Option<(usize, Uuid)>,
+        opaque_image_layer: Option<(usize, &shapes::ImageFill)>,
         skip_image_ids: Option<&HashSet<Uuid>>,
     ) -> Vec<ParagraphBuilderGroup> {
         let fonts = get_font_collection();
@@ -916,7 +957,7 @@ impl TextContent {
             let mut builder = ParagraphBuilder::new(&paragraph_style, fonts);
             let mut has_text = false;
             for span in paragraph.children() {
-                let text_style = if let Some((layer, image_id)) = opaque_image_layer {
+                let text_style = if let Some((layer, image_fill)) = opaque_image_layer {
                     let mut style = span.to_style(
                         &self.bounds(),
                         fallback_fonts,
@@ -925,7 +966,7 @@ impl TextContent {
                     );
                     let mut paint = paint::Paint::default();
                     match span.fills_from_bottom(layer) {
-                        Some(shapes::Fill::Image(img)) if img.id() == image_id => {
+                        Some(shapes::Fill::Image(img)) if img == image_fill => {
                             paint.set_color(skia::Color::BLACK);
                             paint.set_alpha(255);
                         }
@@ -1015,10 +1056,12 @@ impl TextContent {
             })
             .ceil();
 
-        // Re-layout at the intrinsic width (without the HTML margin slack).
+        // Re-layout at the intrinsic width (without the HTML margin slack), or
+        // at the box width when a layout fills it.
+        let line_width = self.auto_width_line_width(content_width, self.bounds.width());
         let mut paragraph_builders = self.paragraph_builder_group_from_text(None);
         let paragraphs =
-            build_paragraphs_from_paragraph_builders(&mut paragraph_builders, content_width);
+            build_paragraphs_from_paragraph_builders(&mut paragraph_builders, line_width);
         let height = paragraphs
             .iter()
             .flatten()
@@ -1088,7 +1131,7 @@ impl TextContent {
 
     pub fn get_width(&self, width: f32) -> f32 {
         if self.grow_type() == GrowType::AutoWidth {
-            self.size.width
+            self.auto_width_line_width(self.size.width, width)
         } else {
             width
         }
@@ -1115,7 +1158,28 @@ impl TextContent {
         if self.layout.needs_update() || self.layout_version != self.content_version {
             return false;
         }
-        self.layout_matches_paint_container(shape)
+        self.layout_matches_paint_container(shape) && self.paint_size_matches(&shape.selrect())
+    }
+
+    /// True when some span has a fill laid over the whole box (gradient or image).
+    fn has_box_relative_fills(&self) -> bool {
+        self.paragraphs.iter().any(|paragraph| {
+            paragraph.children().iter().any(|span| {
+                span.fills
+                    .iter()
+                    .any(|fill| !matches!(fill, shapes::Fill::Solid(_)))
+            })
+        })
+    }
+
+    /// True when the cached fill shaders fit a box of `selrect`'s size.
+    fn paint_size_matches(&self, selrect: &Rect) -> bool {
+        if !self.has_box_relative_fills() {
+            return true;
+        }
+        self.layout_paint_size.is_some_and(|(width, height)| {
+            (width - selrect.width()).abs() < 0.01 && (height - selrect.height()).abs() < 0.01
+        })
     }
 
     pub(crate) fn layout_cache_versions_match(&self) -> bool {
@@ -1124,7 +1188,7 @@ impl TextContent {
 
     pub(crate) fn layout_matches_paint_container(&self, shape: &Shape) -> bool {
         if self.grow_type() == GrowType::AutoWidth {
-            return true;
+            return self.auto_width_layout_matches(shape.selrect().width());
         }
         let Some(layout_w) = self.layout_width else {
             return false;
@@ -1157,11 +1221,13 @@ impl TextContent {
         // Paragraph paints (incl. absolute image/gradient shaders) were built
         // against `self.bounds()` in `paragraph_builder_group_from_text`.
         self.layout_paint_origin = Some(Point::new(self.bounds.x(), self.bounds.y()));
+        self.layout_paint_size = Some((self.bounds.width(), self.bounds.height()));
     }
 
     pub fn force_next_layout_update(&mut self) {
         self.layout_width = None;
         self.layout_paint_origin = None;
+        self.layout_paint_size = None;
         self.layout.cached_extrect.set(None);
         // Bump the content version so update_layout can't early-return: auto-width
         // shapes always match their container and clearing the cache above doesn't
@@ -1174,15 +1240,19 @@ impl TextContent {
         // match the container we are laying out for.
         self.set_xywh(selrect.x(), selrect.y(), selrect.width(), selrect.height());
 
-        // Auto-width ignores selrect width so get-text-dimensions can reuse the cached layout.
-        let layout_matches_container = self.grow_type() == GrowType::AutoWidth
-            || self
-                .layout_width
-                .is_some_and(|w| (w - selrect.width()).abs() < f32::EPSILON);
+        // Auto-width ignores selrect width, unless a layout fills it, so
+        // get-text-dimensions can reuse the cached layout.
+        let layout_matches_container = if self.grow_type() == GrowType::AutoWidth {
+            self.auto_width_layout_matches(selrect.width())
+        } else {
+            self.layout_width
+                .is_some_and(|w| (w - selrect.width()).abs() < f32::EPSILON)
+        };
 
         if !self.layout.needs_update()
             && self.layout_version == self.content_version
             && layout_matches_container
+            && self.paint_size_matches(&selrect)
         {
             return self.size;
         }
@@ -1197,7 +1267,12 @@ impl TextContent {
             }
             GrowType::AutoWidth => {
                 let result = self.text_layout_auto_width();
-                self.layout_width = Some(result.2.width);
+                self.layout_width = Some(if self.fill_width {
+                    let content_width = result.2.width - PARAGRAPH_SET_MARGIN_RIGHT;
+                    self.auto_width_line_width(content_width, selrect.width())
+                } else {
+                    result.2.width
+                });
                 self.set_layout_from_result(result, selrect.width(), selrect.height());
             }
             GrowType::Fixed => {
@@ -1351,7 +1426,9 @@ impl Default for TextContent {
             content_version: 0,
             layout_version: 0,
             layout_width: None,
+            fill_width: false,
             layout_paint_origin: None,
+            layout_paint_size: None,
         }
     }
 }
@@ -1993,8 +2070,10 @@ pub fn calculate_position_data(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::globals::TestRenderResourcesGuard;
+    use crate::render::RenderResources;
 
     #[test]
     fn vertical_align_top_keeps_the_content_at_the_origin() {
@@ -2125,7 +2204,7 @@ mod tests {
         );
     }
 
-    fn test_paragraph(texts: &[&str]) -> Paragraph {
+    pub(crate) fn test_paragraph(texts: &[&str]) -> Paragraph {
         let spans = texts
             .iter()
             .map(|text| {
@@ -2346,6 +2425,69 @@ mod tests {
         );
     }
 
+    fn gradient_fill() -> shapes::Fill {
+        shapes::Fill::LinearGradient(shapes::Gradient::new(
+            (0.5, 0.0),
+            (0.5, 1.0),
+            255,
+            1.0,
+            &[(skia::Color::RED, 0.0), (skia::Color::BLUE, 1.0)],
+        ))
+    }
+
+    fn solid_fill() -> shapes::Fill {
+        shapes::Fill::Solid(shapes::SolidColor(skia::Color::RED))
+    }
+
+    /// A laid-out text shape at 200x100 whose only span has `fills`.
+    fn laid_out_text_shape(grow_type: GrowType, fills: Vec<shapes::Fill>) -> Shape {
+        let mut paragraph = test_paragraph(&["hello"]);
+        paragraph.children_mut()[0].fills = fills;
+        let mut content = TextContent::new(Rect::from_xywh(0.0, 0.0, 200.0, 100.0), grow_type);
+        content.add_paragraph(paragraph);
+
+        let mut shape = Shape::new(Uuid::nil());
+        shape.set_shape_type(shapes::Type::Text(content));
+        shape.set_selrect(0.0, 0.0, 200.0, 100.0);
+        shape
+    }
+
+    /// Whether resizing `shape` to `width`x`height`, with no content change,
+    /// rebuilt its cached Skia paragraphs.
+    fn resize_rebuilds_paragraphs(shape: &mut Shape, width: f32, height: f32) -> bool {
+        let before = Rc::clone(&shape.get_text_content().layout.paragraphs);
+        assert!(!before.is_empty(), "the shape should be laid out");
+        shape.set_selrect(0.0, 0.0, width, height);
+        !Rc::ptr_eq(&before, &shape.get_text_content().layout.paragraphs)
+    }
+
+    // Gradient and image shaders are built into the cached paragraphs against
+    // the box size, so a new box size must rebuild them.
+
+    #[test]
+    fn resizing_a_fixed_text_height_rebuilds_box_relative_fills() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut shape = laid_out_text_shape(GrowType::Fixed, vec![gradient_fill()]);
+        assert!(resize_rebuilds_paragraphs(&mut shape, 200.0, 300.0));
+    }
+
+    #[test]
+    fn resizing_an_auto_width_text_rebuilds_box_relative_fills() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut shape = laid_out_text_shape(GrowType::AutoWidth, vec![gradient_fill()]);
+        assert!(resize_rebuilds_paragraphs(&mut shape, 400.0, 300.0));
+    }
+
+    #[test]
+    fn resizing_a_fixed_text_height_keeps_the_cache_for_solid_fills() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut shape = laid_out_text_shape(GrowType::Fixed, vec![solid_fill()]);
+        assert!(!resize_rebuilds_paragraphs(&mut shape, 200.0, 300.0));
+    }
+
     #[test]
     fn cached_layout_paint_offset_tracks_selrect_move() {
         let mut content = sample_text_content();
@@ -2423,5 +2565,167 @@ mod tests {
         layout.paragraphs = Rc::new(vec![vec![]]);
         layout.clear();
         assert!(layout.needs_update());
+    }
+
+    fn set_width_sizing(shape: &mut Shape, h_sizing: shapes::Sizing) {
+        shape.set_flex_layout_child_data(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            h_sizing,
+            shapes::Sizing::Fix,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+    }
+
+    /// A one-line auto-width text laid out in a `box_width` wide box.
+    fn auto_width_text(
+        align: TextAlign,
+        direction: TextDirection,
+        h_sizing: shapes::Sizing,
+        box_width: f32,
+    ) -> Shape {
+        let mut paragraph = test_paragraph(&["hello"]);
+        paragraph.text_align = align;
+        paragraph.text_direction = direction;
+        paragraph.children_mut()[0].text_direction = direction;
+        let bounds = Rect::from_xywh(0.0, 0.0, box_width, 100.0);
+        let mut content = TextContent::new(bounds, GrowType::AutoWidth);
+        content.add_paragraph(paragraph);
+
+        let mut shape = Shape::new(Uuid::nil());
+        set_width_sizing(&mut shape, h_sizing);
+        shape.set_shape_type(shapes::Type::Text(content));
+        shape.set_selrect(0.0, 0.0, box_width, 100.0);
+        shape
+    }
+
+    /// Left edge and width of the first laid-out line.
+    fn first_line(shape: &Shape) -> (f32, f32) {
+        let paragraphs = &shape.get_text_content().layout.paragraphs;
+        let line = &paragraphs[0][0].get_line_metrics()[0];
+        (line.left as f32, line.width as f32)
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.5,
+            "got {actual}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn auto_width_text_with_fill_width_centers_in_its_box() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let shape = auto_width_text(
+            TextAlign::Center,
+            TextDirection::LTR,
+            shapes::Sizing::Fill,
+            300.0,
+        );
+
+        let (left, width) = first_line(&shape);
+        assert!(width < 100.0, "line width {width}");
+        assert_close(left, (300.0 - width) / 2.0);
+    }
+
+    #[test]
+    fn auto_width_text_with_fill_width_aligns_right_in_its_box() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let shape = auto_width_text(
+            TextAlign::Right,
+            TextDirection::LTR,
+            shapes::Sizing::Fill,
+            300.0,
+        );
+
+        let (left, width) = first_line(&shape);
+        assert_close(left + width, 300.0);
+    }
+
+    #[test]
+    fn rtl_auto_width_text_with_fill_width_follows_its_alignment() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        for (align, expected_left) in [(TextAlign::Left, Some(0.0)), (TextAlign::Right, None)] {
+            // The sizing arrives after the text type, as a later layout update.
+            let mut shape = auto_width_text(align, TextDirection::RTL, shapes::Sizing::Fix, 300.0);
+            set_width_sizing(&mut shape, shapes::Sizing::Fill);
+            shape.set_selrect(0.0, 0.0, 300.0, 100.0);
+
+            let (left, width) = first_line(&shape);
+            match expected_left {
+                Some(expected) => assert_close(left, expected),
+                None => assert_close(left + width, 300.0),
+            }
+        }
+    }
+
+    #[test]
+    fn auto_width_text_without_fill_lays_out_at_its_measured_width() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        for direction in [TextDirection::LTR, TextDirection::RTL] {
+            // A box wider than the text, as while deleting characters before
+            // it shrinks.
+            let shape = auto_width_text(TextAlign::Center, direction, shapes::Sizing::Fix, 300.0);
+
+            let (left, _) = first_line(&shape);
+            assert_close(left, 0.0);
+        }
+    }
+
+    #[test]
+    fn auto_width_text_with_fill_width_keeps_its_measured_size() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let fill = auto_width_text(
+            TextAlign::Center,
+            TextDirection::LTR,
+            shapes::Sizing::Fill,
+            300.0,
+        );
+        let fix = auto_width_text(
+            TextAlign::Center,
+            TextDirection::LTR,
+            shapes::Sizing::Fix,
+            300.0,
+        );
+        let fill_text = fill.get_text_content();
+
+        assert_close(fill_text.width(), fix.get_text_content().width());
+        let rect = fill_text.content_rect(&fill.selrect(), VerticalAlign::Top);
+        assert_close(rect.width(), 300.0);
+    }
+
+    #[test]
+    fn resizing_the_width_of_a_fill_auto_width_text_changes_its_layout() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let fill = auto_width_text(
+            TextAlign::Center,
+            TextDirection::LTR,
+            shapes::Sizing::Fill,
+            300.0,
+        );
+        let fix = auto_width_text(
+            TextAlign::Center,
+            TextDirection::LTR,
+            shapes::Sizing::Fix,
+            300.0,
+        );
+        let wider = Matrix::scale((2.0, 1.0));
+
+        assert!(modifier_changes_text_layout(&fill, &wider));
+        assert!(!modifier_changes_text_layout(&fix, &wider));
     }
 }

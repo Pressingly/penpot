@@ -29,7 +29,7 @@ Editing `CHANGES.md` happens only on explicit request or as part of the release 
 - **Two labels override the Issue Type**: `breaking change` → an entry only under `:boom:`, never in its regular section; `release highlight` → an extra entry under `:rocket:` on top of its regular entry.
 - **Only closed issues**. An open issue in the milestone is not generated, even if someone added a provisional entry by hand before the merge.
 - **Excluded issues**: `no changelog`, `Task` issue type, `Rejected` project status. `release blocker` is not a changelog filter.
-- **Bugs that never reached production** stay out: a bug found and fixed while building a feature of the same, unreleased version never affected users. The flow finds these bugs and labels the sure cases `no changelog` (section 8, Review).
+- **Deterministic `no changelog` candidates** are closed Bugs whose parent is a Feature or Enhancement in the same milestone. Do not infer this exclusion from environments, version strings, labels, or PR/tag chronology; review and ask before applying the label (section 8, Review).
 - **Excluded PRs**: a PR with `no issue required` does not bring an entry of its own.
 - **An issue with no milestone** belongs to another (probably private) project: it is neither changelog candidate nor anomaly.
 
@@ -148,7 +148,7 @@ Generated from the advisories that declare the version in `patched_versions`; ne
 
 - **Source and filter**: `python3 scripts/gh.py advisories --patched-version <VERSION>` keeps the advisories whose `vulnerabilities[*].patched_versions` contain the version as an exact token (so `2.19.1` never matches `2.19.10`). Any state is valid — `triage`, `draft`, `published` — because the advisory may still be unpublished when the changelog is written.
 - **Fill the advisories first**: `patched_versions` must be filled before generating the changelog. The release process publishes the advisories with (or after) the release; the changelog does not wait for publication.
-- **PR reference**: a merged PR in the milestone labelled `pr pt` whose body contains the GHSA id contributes its number inline; several PRs go comma-separated. An advisory with no PR is legal: the entry links only the advisory.
+- **PR reference**: a merged PR in the milestone labelled `pr pt` contributes its number inline when its body references the GHSA id, written as a markdown link or starting a line after an optional list marker and label (`Fixes`, `Closes`, `Relates to`, `Security advisory:`); an id mentioned only in passing inside a sentence does not count. Several PRs go comma-separated. An advisory with no PR is legal: the entry links only the advisory.
 - **Missing `patched_versions`**: when a `pr pt` PR references an advisory that declares no matching `patched_versions`, `security` prints a warning on stderr and leaves it out. Fix the advisory, not `CHANGES.md`.
 - **Entry format**: `- Fix <description> (<advisory URL>) (PR: [#PR](...))`. The description is `Fix` plus the advisory summary, with the first word decapitalized unless it starts with an acronym (`SVG`, `CVE-...`).
 - **Wording**: the flow may polish the description. Re-running `security --write` rewrites it from the summary, so the durable place for wording is the advisory summary on GitHub; keep it a problem statement, because the generator adds `Fix`.
@@ -171,8 +171,9 @@ python3 scripts/changelog.py collect "<VERSION>" > "$snapshot"
 ### Review
 
 - Use `eligible_issues` to select entries, `comparison` to reconcile the current text (section 9), and `prs` and `related_prs` to verify links. Reference only `MERGED` PRs. If a closing PR was closed unmerged, look for its replacement; use `check-merged` for PRs looked up outside the snapshot.
-- Review `dev_only_bugs`. A bug with a `Feature` or `Enhancement` parent in the same milestone is a sure case (`auto`). An epic parent in the same milestone, a `regression` label, or an unreleased-only environment is only a hint (`suggested`). Show candidates to the user, who labels the ones they confirm.
-- **Separate GitHub write, only if there are sure cases:** `python3 scripts/changelog.py dev-only-bugs "<VERSION>" --snapshot "$snapshot" --apply` adds `no changelog` to `auto` issues and prints each successful edit to stdout. If a later edit fails, earlier edits still stand. Collect again after applying labels before proceeding.
+- The only deterministic development-only bug rule is a closed Bug whose parent is a `Feature` or `Enhancement` in the same milestone. `scripts/changelog.py collect` lists only these issues in `dev_only_bugs.auto`; it does not infer eligibility from environment/version text, `regression`, `release blocker`, or PR/tag chronology.
+- During `update-changelog`, show each deterministic candidate with links to the Bug and parent, then ask before changing GitHub labels. On explicit approval, `dev-only-bugs --apply` adds `no changelog` to exactly those candidates; collect again before writing the changelog. Do not review other bugs or non-Bug `release blocker` issues for this label.
+- `release blocker` alone excludes nothing. Ordinary eligibility rules still apply.
 
 ### Write
 
@@ -219,7 +220,7 @@ Start from a fresh `collect` snapshot. Refresh it if GitHub changes during revie
 - **C — released X.Y.0 version without a `:rocket:` section** (gap; patches never carry highlights).
 - **D — `:rocket:` entry without issue AND PR references** (gap).
 
-**Bugs that may never have reached production** are warnings too (section 8, Review): sure cases still unlabelled and candidates for the user to confirm. They never count toward the total.
+**Deterministic development-only bugs** may appear as a report warning (section 8, Review): only closed Bug issues parented by a same-milestone Feature or Enhancement qualify. They never count toward the anomaly total.
 
 Anything else is a rule violation, not a report item: fix it in the pre-flight and re-run.
 

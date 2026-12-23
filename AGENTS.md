@@ -2,10 +2,11 @@
 
 ## HARD RULES (always apply — no exceptions)
 
-- **Never `git push`, force-push, or modify `git origin`** (or any other remote).
-  The user pushes from their own shell. If a push is required to surface the
-  agent's work (e.g. force-push after an amend), state this in the response and
-  wait for the user to push. Do not change the remote URL, do not switch SSH↔HTTPS.
+- **Never `git push`, force-push, or modify `git origin`** (or any other remote)
+  unless the user explicitly asks for it. By default, the user pushes from their
+  own shell. If a push is required to surface the agent's work and the user has
+  not explicitly asked for it, state this in the response and wait for the user
+  to push. Do not change the remote URL, do not switch SSH↔HTTPS.
 - **Never amend a commit that has been pushed** unless the user explicitly asks.
   If the user pushes, treat that commit as final from the agent's side.
 - **Never edit `CHANGES.md` by hand** in commits or PRs. The changelog is
@@ -13,8 +14,16 @@
   via `mem:workflow/updating-changelog` (the `update-changelog` skill flow) or
   on explicit user request.
 - **Never pipe test output directly to filters** (`| head`, `| tail`, `| grep`, etc.).
-  Always redirect to a file first: `command > /tmp/output.txt 2>&1`, then read/grep the file.
-  This prevents hiding test failures. See `mem:testing` for details.
+  Let the harness capture the output: it saves large results to a file you can
+  read and grep. Redirect manually only when you need a stable path. This
+  prevents hiding test failures. See `mem:testing` for details.
+- **Never introduce a new function or macro name ending in `!`.** Side
+  effects alone do not justify it: only the exceptions documented in
+  `mem:clojure/design-rules` (public mutators of `app.db` and helpers over
+  transients), and a new one must be registered in `mem:clojure/idioms`
+  with its justification before it is used. Existing names stay until their
+  refactor; a new one fails review. See `mem:clojure/design-rules` before
+  naming anything.
 - **Read `AGENTS.local.md` after this file whenever it exists.** It carries
   the developer's steering for this project and overrides this file on prose style and
   workflow, but not on project policy, where instructions here prevail.
@@ -28,12 +37,18 @@
   - Before `gh pr create` / `gh pr edit` → `mem:workflow/creating-prs` (title format, body structure, AI note)
   Don't infer format from the title of a previous commit/issue/PR — the memory
   is the source of truth.
+- **Everything in code MUST be in English.** Identifiers (functions,
+  variables, types, namespaces), code comments, docstrings, test
+  descriptions, log hints — always English, regardless of the language the
+  author works in. Tests are not an exception. The only place another
+  language may appear in the codebase is product copy rendered through the
+  i18n system.
 
 ## CRITICAL: Read module memories BEFORE writing any code
 
 Do this **before planning, before coding, before touching any file**:
 
-1. Read `critical-info` (use `serena_read_memory critical-info` or read `.serena/memories/critical-info.md`).
+1. Read `critical-info` through Serena (see "Accessing memories" below) or read `.serena/memories/critical-info.md`.
    It describes the project structure and tells you which modules exist.
 2. From `critical-info`, identify which modules your task affects.
 3. Read each affected module's **core memory** — the name is `<module>/core`
@@ -98,9 +113,12 @@ referenced directly from `critical-info` or other memories.
 
 ## Accessing memories
 
-- **If `serena_read_memory` / `serena_list_memories` tools are available**: use them.
-  `serena_read_memory` takes a memory name (e.g. `critical-info`, `frontend/core`).
-- **If tools are NOT available**: read the filesystem directly.
+- **If Serena's `serena_repl` tool is available** (Serena 2.x): call `s.mem.read_memory(name)`
+  and `s.mem.list_memories()` through it.
+- **If Serena's `read_memory` / `list_memories` tools are available** (Serena 1.x; some clients
+  show them as `serena_read_memory` / `serena_list_memories`): use them.
+- Either way, `read_memory` takes a memory name (e.g. `critical-info`, `frontend/core`).
+- **If Serena is NOT available**: read the filesystem directly.
   Memory name `mem:foo/bar` maps to file `.serena/memories/foo/bar.md`.
 
 ## Cross-reference convention
@@ -133,11 +151,6 @@ precision while maintaining a strong focus on maintainability and performance.
 ---
 
 # Available Scripts & Tools
-
-## Native opencode Tools (callable directly by the LLM)
-
-- `paren-repair` — Fix mismatched delimiters + reformat Clojure files. Example: `paren-repair(files="src/foo.clj, src/bar.cljs")`
-- `penpot-psql` — Execute SQL against the Penpot database. Example: `penpot-psql(sql="SELECT version();")`
 
 ## Scripts (from repo root via `scripts/<name>`)
 

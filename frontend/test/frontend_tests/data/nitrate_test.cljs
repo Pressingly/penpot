@@ -8,6 +8,7 @@
   (:require
    [app.common.time :as ct]
    [app.common.uri :as u]
+   [app.config :as cf]
    [app.main.data.event :as ev]
    [app.main.data.modal :as modal]
    [app.main.data.nitrate :as dnt]
@@ -15,10 +16,12 @@
    [app.main.data.notifications :as ntf]
    [app.main.data.team :as dt]
    [app.main.repo :as rp]
+   [app.main.router :as rt]
    [app.main.store :as st]
    [app.main.ui.auth.verify-token :as verify-token]
    [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
+   [frontend-tests.helpers.async :as async]
    [frontend-tests.helpers.mock :as mock]
    [potok.v2.core :as ptk]))
 
@@ -161,53 +164,48 @@
                    :query
                    u/query-string->map))))))
 
-(t/deftest build-nitrate-callback-urls-preserves-hash-query
-  (t/testing "appends subscription to an existing query inside the hash route"
-    (let [base-url  "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-error"
-               (:error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-finish-error"
-               (:finish-error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?team-id=e6666530-0216-81c8-8007-f17d6087b74f&subscription=nitrate-checkout-cancelled"
-               (:cancel-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-preserves-query-router-params
+  (let [base-url  "https://localhost:3449/?screen=dashboard-recent&team-id=team-123"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-finish-error"
+             (:finish-error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&team-id=team-123&subscription=nitrate-checkout-cancelled"
+             (:cancel-callback callbacks)))))
 
-(t/deftest build-nitrate-callback-urls-adds-hash-query-when-missing
-  (t/testing "adds a hash query when the route has no query string yet"
-    (let [base-url  "https://localhost:3449/#/settings/subscriptions"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-adds-query-to-admin-console-url
+  (let [base-url  "https://localhost:3449/admin-console/"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/admin-console/?subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))))
 
-(t/deftest build-nitrate-callback-urls-adds-regular-query-without-hash
-  (t/testing "falls back to the regular URL query when there is no hash route"
-    (let [base-url  "https://localhost:3449/admin-console/licenses/billing?foo=bar"
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/admin-console/licenses/billing?foo=bar&subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks))))))
+(t/deftest build-nitrate-callback-urls-preserves-encoded-query-values
+  (let [base-url  "https://localhost:3449/?screen=dashboard-recent&name=R%26D+%2F+caf%C3%A9"
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=dashboard-recent&name=R%26D+/+caf%C3%A9&subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))))
 
 (t/deftest build-nitrate-callback-urls-accepts-uri-object
-  (t/testing "accepts a URI object as base url (used by the nitrate-form modal)"
-    (let [base-url  (u/uri "https://localhost:3449/#/settings/subscriptions")
-          callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-error"
-               (:error-callback callbacks))))))
+  (let [base-url  (u/uri "https://localhost:3449/?screen=settings-subscription")
+        callbacks (dnt/build-nitrate-callback-urls base-url base-url)]
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))))
 
 (t/deftest build-nitrate-callback-urls-uses-separate-error-base
-  (t/testing "error callbacks use base-error-url while success/cancel use base-url"
-    (let [callbacks (dnt/build-nitrate-callback-urls
-                     "https://localhost:3449/#/dashboard/recent"
-                     "https://localhost:3449/#/settings/subscriptions")]
-      (t/is (= "https://localhost:3449/#/dashboard/recent?subscription=subscribed-to-penpot-nitrate"
-               (:success-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-error"
-               (:error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/settings/subscriptions?subscription=nitrate-checkout-finish-error"
-               (:finish-error-callback callbacks)))
-      (t/is (= "https://localhost:3449/#/dashboard/recent?subscription=nitrate-checkout-cancelled"
-               (:cancel-callback callbacks))))))
+  (let [callbacks (dnt/build-nitrate-callback-urls
+                   "https://localhost:3449/admin-console/"
+                   "https://localhost:3449/?screen=settings-subscription")]
+    (t/is (= "https://localhost:3449/admin-console/?subscription=subscribed-to-penpot-nitrate"
+             (:success-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-error"
+             (:error-callback callbacks)))
+    (t/is (= "https://localhost:3449/?screen=settings-subscription&subscription=nitrate-checkout-finish-error"
+             (:finish-error-callback callbacks)))
+    (t/is (= "https://localhost:3449/admin-console/?subscription=nitrate-checkout-cancelled"
+             (:cancel-callback callbacks)))))
 
 (t/deftest go-to-subscription-url-is-a-string
   (t/testing "must be a string so licenses/billing?callback=... survives query encoding"
@@ -345,10 +343,79 @@
 (t/deftest build-admin-console-billing-url-encodes-string-callback
   (t/testing "billing callback query param round-trips as a real URL string"
     (let [public-uri (u/uri "https://localhost:3449/")
-          callback   "https://localhost:3449/#/settings/subscriptions"
+          callback   "https://localhost:3449/?screen=settings-subscription"
           href       (dnt/build-admin-console-url
                       public-uri
                       "licenses/billing"
                       {:callback callback})
           parsed     (-> href u/uri :query u/query-string->map :callback)]
       (t/is (= callback parsed)))))
+
+(defn- ^:async observe-add-team-rejected-by-permissions
+  "Runs `add-team-to-organization` for `team` while the backend rejects it
+  with `:not-allowed`, as when another session changed the permissions
+  after the modal opened. Resolves to the emitted events."
+  [team]
+  (let [emitted (atom [])
+        event   (dnt/add-team-to-organization {:team-id (:id team)
+                                               :organization-id "org-2"
+                                               :skip-audit? true})
+        state   {:teams {(:id team) team}}]
+    (await
+     (mock/with-mocks*
+       {rt/get-current-token (mock/stub (constantly "?screen=dashboard&team-id=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"))
+        rp/cmd! (mock/stub
+                 (fn [cmd _params]
+                   (case cmd
+                     :check-nitrate-sso (rx/of {:authorized true})
+                     ::dnt/add-team-to-organization
+                     (rx/throw (ex-info "not allowed" {:type :validation :code :not-allowed})))))
+        modal/show (mock/stub (fn [& args] {:modal-show args}))}
+       (await (async/observe (ptk/watch event state nil)
+                             :on-next #(swap! emitted conj %)))))
+    @emitted))
+
+(t/deftest ^:async add-team-to-organization-shows-no-permission-on-stale-move
+  (let [emitted (await (observe-add-team-rejected-by-permissions
+                        {:id "team-1" :organization {:id "org-1"}}))]
+    (t/is (= 2 (count emitted)))
+    (t/is (= ::dt/fetch-teams (ptk/type (first emitted))))
+    (t/is (= {:modal-show [:no-permission-modal {:type :no-organizations-change}]}
+             (second emitted)))))
+
+(t/deftest ^:async add-team-to-organization-shows-no-permission-on-stale-add
+  (let [emitted (await (observe-add-team-rejected-by-permissions
+                        {:id "team-1"}))]
+    (t/is (= 2 (count emitted)))
+    (t/is (= ::dt/fetch-teams (ptk/type (first emitted))))
+    (t/is (= {:modal-show [:no-permission-modal {:type :no-organizations-create}]}
+             (second emitted)))))
+
+(def ^:private sso-query-string
+  "screen=workspace&team-id=1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d")
+
+(defn- ^:async observe-retry-organization-sso
+  "Runs `retry-organization-sso` with the given answer from the backend and
+  resolves to the uri the user is sent to."
+  [rpc-answer]
+  (let [emitted (atom [])
+        event   (dnt/retry-organization-sso {:team-id "team-1"
+                                             :organization-id "org-1"
+                                             :query-string sso-query-string})]
+    (await
+     (mock/with-mocks*
+       {rp/cmd! (mock/stub (fn [_cmd _params] (rx/of rpc-answer)))}
+       (await (async/observe (ptk/watch event {} nil)
+                             :on-next #(swap! emitted conj %)))))
+    ;; `nav-raw` exposes its destination through `@event`.
+    (-> @emitted first deref :uri)))
+
+(t/deftest ^:async retry-organization-sso-lands-on-the-route-of-the-token
+  (t/testing "without a redirect uri the user goes back to the route of the token"
+    (let [target (await (observe-retry-organization-sso {:authorized true}))]
+      (t/is (= (str cf/public-uri "?" sso-query-string) target))))
+
+  (t/testing "the redirect uri of the backend wins over the route of the token"
+    (let [target (await (observe-retry-organization-sso {:authorized false
+                                                         :redirect-uri "https://idp.example.com/authorize"}))]
+      (t/is (= "https://idp.example.com/authorize" target)))))

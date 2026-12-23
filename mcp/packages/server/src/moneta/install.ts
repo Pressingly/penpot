@@ -23,6 +23,7 @@
 import type { Logger } from "pino";
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
+import { McpAuthenticationResult } from "../McpAuthentication";
 import { edgeGate } from "./bridge";
 import { CognitoClient } from "./cognito";
 import { loadMonetaAuthConfig, UPSTREAM_SCOPE } from "./config";
@@ -121,6 +122,17 @@ function identityAsUserTokenMiddleware() {
         }
         next();
     };
+}
+
+/**
+ * Stands in for the upstream McpAuthentication on /mcp in Cognito mode. The
+ * upstream handler would take the Cognito bearer itself as the userToken and
+ * reject the email-shaped identity on its query-token pattern; the bearer
+ * guard has already verified the token, so the pairing identity it resolved
+ * is the only userToken a session may carry.
+ */
+export function monetaAuthentication(req: any): McpAuthenticationResult {
+    return new McpAuthenticationResult(req.auth?.extra?.identity as string | undefined);
 }
 
 /**
