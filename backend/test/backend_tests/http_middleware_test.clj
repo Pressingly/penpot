@@ -12,7 +12,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
-   [app.http :as-alias http]
+   [app.http :as http]
    [app.http.access-token :as access-token]
    [app.http.auth-request]
    [app.http.errors :as http-errors]
@@ -45,7 +45,9 @@
   (binding [cf/config (assoc cf/config :mpass-edge-secret test-edge-secret)]
     (next)))
 
-(t/use-fixtures :once th/state-init)
+(t/use-fixtures :once (t/compose-fixtures
+                       (partial th/init-config [:enable-access-tokens])
+                       th/init-system))
 (t/use-fixtures :each th/database-reset with-test-edge-secret)
 
 (defn- edge-request
@@ -123,7 +125,8 @@
     (let [response (handler nil)]
       (t/is (nil? response)))
 
-    (let [response (handler {::http/auth-data {:type :token :token "foobar" :claims {:tid (:id token)}}})]
+    (let [response (handler {::http/auth-data {:type :token :token (:token token)
+                                               :claims (tokens/verify th/*system* {:token (:token token)})}})]
       (t/is (= #{} (:app.http.access-token/perms response)))
       (t/is (= (:id profile) (:app.http.access-token/profile-id response))))))
 
@@ -131,9 +134,14 @@
   (let [profile (th/create-profile* 1)
         token   (db/tx-run! th/*system* app.rpc.commands.access-token/create-access-token
                             (:id profile) "test" nil "mcp")
-        handler (#'app.http.access-token/wrap-authz identity th/*system*)
-        request {::http/auth-data {:type :token :token "foobar" :claims {:tid (:id token)}}}
+        handler (#'app.http.access-token/wrap-authz
+                 identity (assoc th/*system* :app.http.access-token/allow-mcp true))
+        request {::http/auth-data {:type :token :token (:token token)
+                                   :claims (tokens/verify th/*system* {:token (:token token)})}}
         response (handler request)]
+    (t/is (nil? (:app.http.access-token/profile-id
+                 ((#'app.http.access-token/wrap-authz identity th/*system*) request)))
+          "MCP tokens do not authenticate routes that have not opted in")
     ;; Must set ::actoken/id from claims :tid
     (t/is (= (:id token) (:app.http.access-token/id response)))
     ;; Must set ::actoken/type from database
@@ -141,6 +149,30 @@
     ;; Existing assertions still pass
     (t/is (= #{} (:app.http.access-token/perms response)))
     (t/is (= (:id profile) (:app.http.access-token/profile-id response)))))
+
+(t/deftest access-token-authz-follows-flags
+  (let [profile  (th/create-profile* 1)
+        create   #(db/tx-run! th/*system* app.rpc.commands.access-token/create-access-token
+                              (:id profile) "test" nil %)
+        request  (fn [{:keys [token]}]
+                   {::http/auth-data {:type :token :token token
+                                      :claims (tokens/verify th/*system* {:token token})}})
+        auth     (fn [flags token]
+                   (with-redefs [cf/flags flags]
+                     (let [handler (#'app.http.access-token/wrap-authz
+                                    identity (assoc th/*system* :app.http.access-token/allow-mcp true))]
+                       (:app.http.access-token/profile-id (handler (request token))))))
+        personal (create nil)
+        mcp      (create "mcp")]
+    (t/testing "only mcp: MCP tokens authenticate, personal tokens do not"
+      (t/is (= (:id profile) (auth #{:mcp} mcp)))
+      (t/is (nil? (auth #{:mcp} personal))))
+    (t/testing "only access-tokens: both authenticate"
+      (t/is (= (:id profile) (auth #{:access-tokens} mcp)))
+      (t/is (= (:id profile) (auth #{:access-tokens} personal))))
+    (t/testing "neither flag: the middleware is not installed"
+      (with-redefs [cf/flags #{}]
+        (t/is (nil? ((:compile app.http.access-token/authz))))))))
 
 (defrecord MethodAwareDummyRequest [req-method headers]
   yreq/IRequest
@@ -976,25 +1008,25 @@
                                           :auth-token-cookie-max-age idle
                                           :auth-token-cookie-max-age-absolute absolute
                                           default)))]
-      (let [expanded (ig/expand-key :app.http.session.tasks/gc {})]
+      (let [expanded (ig/expand-key :app.http.session/job-def {})]
         (t/is (= idle
-                 (get-in expanded [:app.http.session.tasks/gc
+                 (get-in expanded [:app.http.session/job-def
                                    :app.http.session.tasks/max-age]))
               "task max-age should carry the configured idle window")
         (t/is (= absolute
-                 (get-in expanded [:app.http.session.tasks/gc
+                 (get-in expanded [:app.http.session/job-def
                                    :app.http.session.tasks/max-age-absolute]))
               "task max-age-absolute should carry the configured absolute cap")))
     (with-redefs [cf/get (fn
                            ([_k] nil)
                            ([_k default] default))]
-      (let [expanded (ig/expand-key :app.http.session.tasks/gc {})]
+      (let [expanded (ig/expand-key :app.http.session/job-def {})]
         (t/is (= session/default-cookie-max-age
-                 (get-in expanded [:app.http.session.tasks/gc
+                 (get-in expanded [:app.http.session/job-def
                                    :app.http.session.tasks/max-age]))
               "task max-age should fall back to the default idle window")
         (t/is (= session/default-cookie-max-age-absolute
-                 (get-in expanded [:app.http.session.tasks/gc
+                 (get-in expanded [:app.http.session/job-def
                                    :app.http.session.tasks/max-age-absolute]))
               "task max-age-absolute should fall back to the default absolute cap")))))
 
@@ -1003,15 +1035,15 @@
         params {:app.db/pool pool
                 :app.http.session.tasks/max-age (ct/duration {:days 7})
                 :app.http.session.tasks/max-age-absolute (ct/duration {:days 30})}]
-    (t/is (nil? (ig/assert-key :app.http.session.tasks/gc params))
+    (t/is (nil? (ig/assert-key :app.http.session/job-def params))
           "absolute cap above the idle window should pass")
-    (t/is (nil? (ig/assert-key :app.http.session.tasks/gc
+    (t/is (nil? (ig/assert-key :app.http.session/job-def
                                (assoc params
                                       :app.http.session.tasks/max-age-absolute
                                       (ct/duration {:days 7}))))
           "absolute cap equal to the idle window should pass")
     (t/is (thrown? IllegalArgumentException
-                   (ig/assert-key :app.http.session.tasks/gc
+                   (ig/assert-key :app.http.session/job-def
                                   (assoc params
                                          :app.http.session.tasks/max-age-absolute
                                          (ct/duration {:days 3}))))
@@ -1289,3 +1321,52 @@
           decoded (json/decode encoded :key-fn json/read-kebab-key)]
       (t/is (str/includes? encoded "invalid-storage-metadata"))
       (t/is (string? (:explain decoded))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; MCP OAUTH UNDER PROXY-HEADER AUTH
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(def ^:private mcp-oauth-endpoints
+  [[:get "/.well-known/oauth-authorization-server/api/mcp/oauth"]
+   [:get "/api/mcp/oauth/resource"]
+   [:get "/api/mcp/oauth/authorize"]
+   [:post "/api/mcp/oauth/register"]
+   [:post "/api/mcp/oauth/token"]
+   [:get "/api/mcp/oauth/request"]
+   [:post "/api/mcp/oauth/decision"]])
+
+(defn- router-handler-with-flags
+  [flags]
+  (binding [cf/flags flags]
+    (let [oauth  (ig/init-key :app.http.mcp-oauth/routes th/*system*)
+          router (ig/init-key :app.http/router
+                              (assoc th/*system* :app.http.mcp-oauth/routes oauth))]
+      (#'http/router-handler router))))
+
+(defn- login-cookie
+  [profile]
+  (let [session (session/create-session (::session/manager th/*system*)
+                                        {:profile-id (:id profile)})
+        token   (:token (#'session/assign-token th/*system* session))]
+    {(cf/get :auth-token-cookie-name) token}))
+
+(t/deftest mcp-oauth-routes-absent-under-proxy-header-auth
+  (let [alice   (th/create-profile* 1 {:is-active true})
+        bob     (th/create-profile* 2 {:is-active true})
+        handler (router-handler-with-flags (conj cf/flags :x-auth-request-headers))]
+    (doseq [[method path] mcp-oauth-endpoints]
+      (let [response (handler (edge-request {:method  method
+                                             :path    path
+                                             :cookies (login-cookie alice)
+                                             :headers {"x-auth-request-email" (:email bob)}}))]
+        (t/is (= 404 (::yres/status response)) (str method " " path))))))
+
+(t/deftest mcp-oauth-routes-mounted-without-proxy-header-auth
+  (let [handler (router-handler-with-flags (disj cf/flags :x-auth-request-headers))]
+    (doseq [[method path] mcp-oauth-endpoints]
+      (t/is (not= 404 (::yres/status (handler (th/make-dummy-request {:method method :path path}))))
+            (str method " " path)))
+    (t/is (= 200 (::yres/status (handler (th/make-dummy-request
+                                          {:path "/.well-known/oauth-authorization-server/api/mcp/oauth"})))))
+    (t/is (= 401 (::yres/status (handler (th/make-dummy-request
+                                          {:path "/api/mcp/oauth/request"})))))))

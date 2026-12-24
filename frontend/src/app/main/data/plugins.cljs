@@ -11,6 +11,8 @@
    [app.common.files.changes-builder :as pcb]
    [app.common.logging :as log]
    [app.common.time :as ct]
+   [app.common.uri :as u]
+   [app.config :as cf]
    [app.main.data.changes :as dch]
    [app.main.data.event :as ev]
    [app.main.data.modal :as modal]
@@ -33,15 +35,28 @@
     (update [_ state]
       (assoc-in state [:plugins-permissions-peek :data id] permissions))))
 
+(defn- resolve-http-manifest-url
+  [url]
+  (when (string? url)
+    (try
+      (let [parsed (js/URL. url (str cf/public-uri))]
+        (when (contains? #{"http:" "https:"} (.-protocol parsed))
+          (.-href parsed)))
+      (catch :default _ nil))))
+
 (defn fetch-manifest
   [plugin-url]
-  (->> (http/send! {:method :get
-                    :uri plugin-url
-                    :omit-default-headers true
-                    :response-type :json})
-       (rx/timeout 15000)
-       (rx/map :body)
-       (rx/map #(preg/parse-manifest plugin-url %))))
+  (if-let [resolved-url (resolve-http-manifest-url plugin-url)]
+    (->> (http/send! {:method :get
+                      :uri (str (u/add-query-param resolved-url :version cf/compiled-version-tag))
+                      :omit-default-headers true
+                      :response-type :json})
+         (rx/timeout 15000)
+         (rx/map :body)
+         (rx/map #(preg/parse-manifest plugin-url resolved-url %)))
+    (rx/throw (ex/error :type :validation
+                        :code :invalid-manifest-url
+                        :hint "Plugin manifest URL must use HTTP or HTTPS"))))
 
 (defn save-current-plugin
   [id]
@@ -57,60 +72,76 @@
     (update [_ state]
       (update-in state [:workspace-local :open-plugins] (fnil disj #{}) id))))
 
+(defn- global-blocked?
+  "True, after warning the user, when the plugin asks for global scope
+  or management permissions it is not allowed to have."
+  [plugin]
+  (when (and (preg/global-requested? plugin)
+             (not (preg/global-allowed? plugin)))
+    (log/warn :hint "Global plugins are not allowed from this host"
+              :plugin-id (:plugin-id plugin)
+              :host (:host plugin))
+    (st/emit! (ntf/warn (tr "workspace.plugins.error.global-not-allowed")))
+    true))
+
 (defn start-plugin!
-  [{:keys [plugin-id name version description host code permissions allow-background]} ^js extensions]
-  (let [load-plugin (unchecked-get ug/global "ɵloadPlugin")]
-    (if (fn? load-plugin)
-      (-> (load-plugin
-           #js {:pluginId plugin-id
-                :name name
-                :version version
-                :description description
-                :host host
-                :code code
-                :allowBackground (boolean allow-background)
-                :permissions (apply array permissions)}
-           nil
-           extensions)
+  [{:keys [plugin-id name version description host code permissions allow-background scope] :as plugin} ^js extensions]
+  (when-not (global-blocked? plugin)
+    (let [load-plugin (unchecked-get ug/global "ɵloadPlugin")]
+      (if (fn? load-plugin)
+        (-> (load-plugin
+             #js {:pluginId plugin-id
+                  :name name
+                  :version version
+                  :description description
+                  :host host
+                  :code code
+                  :allowBackground (boolean allow-background)
+                  :scope scope
+                  :permissions (apply array permissions)}
+             nil
+             extensions)
 
-          (p/catch (fn [cause]
-                     (ex/print-throwable cause :prefix "Plugin Error")
-                     (errors/flash :cause cause :type :handled))))
+            (p/catch (fn [cause]
+                       (ex/print-throwable cause :prefix "Plugin Error")
+                       (errors/flash :cause cause :type :handled))))
 
-      (log/warn :hint "Plugin runtime not initialized yet"
-                :plugin-id plugin-id
-                :action "start-plugin!"))))
-
-(defn- load-plugin!
-  [{:keys [plugin-id name version description host code icon permissions]}]
-  (st/emit! (pflag/initialize plugin-id version)
-            (save-current-plugin plugin-id))
-
-  (let [load-plugin (unchecked-get ug/global "ɵloadPlugin")]
-    (if (fn? load-plugin)
-      (-> (load-plugin
-           #js {:pluginId plugin-id
-                :name name
-                :description description
-                :version version
-                :host host
-                :code code
-                :icon icon
-                :permissions (apply array permissions)}
-           (fn []
-             (st/emit! (remove-current-plugin plugin-id))))
-
-          (p/catch (fn [cause]
-                     (st/emit! (remove-current-plugin plugin-id))
-                     (ex/print-throwable cause :prefix "Plugin Error")
-                     (errors/flash :cause cause :type :handled))))
-
-      (do
         (log/warn :hint "Plugin runtime not initialized yet"
                   :plugin-id plugin-id
-                  :action "load-plugin!")
-        (st/emit! (remove-current-plugin plugin-id)
-                  (ntf/warn (tr "plugins.runtime-unavailable")))))))
+                  :action "start-plugin!")))))
+
+(defn- load-plugin!
+  [{:keys [plugin-id name version description host code icon permissions scope] :as plugin}]
+  (when-not (global-blocked? plugin)
+    (st/emit! (pflag/initialize plugin-id version)
+              (save-current-plugin plugin-id))
+
+    (let [load-plugin (unchecked-get ug/global "ɵloadPlugin")]
+      (if (fn? load-plugin)
+        (-> (load-plugin
+             #js {:pluginId plugin-id
+                  :name name
+                  :description description
+                  :version version
+                  :host host
+                  :code code
+                  :icon icon
+                  :scope scope
+                  :permissions (apply array permissions)}
+             (fn []
+               (st/emit! (remove-current-plugin plugin-id))))
+
+            (p/catch (fn [cause]
+                       (st/emit! (remove-current-plugin plugin-id))
+                       (ex/print-throwable cause :prefix "Plugin Error")
+                       (errors/flash :cause cause :type :handled))))
+
+        (do
+          (log/warn :hint "Plugin runtime not initialized yet"
+                    :plugin-id plugin-id
+                    :action "load-plugin!")
+          (st/emit! (remove-current-plugin plugin-id)
+                    (ntf/warn (tr "plugins.runtime-unavailable"))))))))
 
 (defn open-plugin!
   [{:keys [url] :as manifest} user-can-edit?]
@@ -153,10 +184,12 @@
                 ;; Manifests match exactly - safe to load
                 :else
                 (load-plugin! manifest))))
-          (fn [_err]
+          (fn [err]
             ;; Error fetching the manifest - can't verify integrity
             ;; Show error instead of loading potentially tampered code
-            (st/emit! (ntf/warn (tr "workspace.plugins.error.unreachable"))))))
+            (st/emit! (ntf/warn (if (= ::preg/global-not-allowed (:type (ex-data err)))
+                                  (tr "workspace.plugins.error.global-not-allowed")
+                                  (tr "workspace.plugins.error.unreachable")))))))
     ;; Bundled plugins (no URL) - trusted, load directly
     (load-plugin! manifest)))
 

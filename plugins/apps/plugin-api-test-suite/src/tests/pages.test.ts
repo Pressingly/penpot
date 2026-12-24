@@ -52,10 +52,11 @@ describe('Pages', () => {
     const page = ctx.penpot.createPage();
     await ctx.penpot.openPage(page);
     page.remove();
-    // The switch to another page happens asynchronously; wait for it.
+    // The switch to another page happens asynchronously; wait for it. Until it
+    // lands the workspace is not ready, so `currentPage` can briefly be null.
     const start = Date.now();
     let active = ctx.penpot.currentPage;
-    while (active && active.id === page.id && Date.now() - start < 2000) {
+    while ((!active || active.id === page.id) && Date.now() - start < 2000) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       active = ctx.penpot.currentPage;
     }
@@ -93,6 +94,19 @@ describe('Pages', () => {
   });
 
   // Edge cases.
+  test('page root cannot be removed', async (ctx) => {
+    const page = ctx.penpot.currentPage;
+    expect(page).not.toBeNull();
+    if (page) {
+      const root = page.root;
+      expect(page.findShapes().some((s) => s.id === root.id)).toBe(true);
+      expect(() => root.remove()).toThrow();
+      await ctx.penpot.waitForLayoutUpdate();
+      expect(page.root.id).toBe(root.id);
+      expect(page.getShapeById(ctx.board.id)).not.toBeNull();
+    }
+  });
+
   test('getShapeById of an unknown id returns null', (ctx) => {
     const page = ctx.penpot.currentPage;
     expect(page).not.toBeNull();

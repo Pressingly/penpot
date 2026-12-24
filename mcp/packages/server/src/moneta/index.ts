@@ -7,7 +7,10 @@
  *
  * - `index.ts`            — forces multi-user mode when Cognito auth is enabled.
  * - `PenpotMcpServer.ts`  — `start()` calls `installMonetaAuth(app, logger)`
- *                           before registering the /mcp /sse /messages routes.
+ *                           before registering the /mcp /sse /messages routes,
+ *                           and /mcp takes its userToken from
+ *                           `monetaAuthentication(req)` instead of the
+ *                           upstream McpAuthentication.
  * - `PluginBridge.ts`     — `pluginUserToken(request, queryToken)` pairs
  *                           plugin connections; in Cognito mode it uses only
  *                           edge-trusted identity headers, never ?userToken=.
@@ -19,5 +22,5 @@
  */
 
 export { monetaAuthEnabled } from "./config";
-export { installMonetaAuth } from "./install";
+export { installMonetaAuth, monetaAuthentication } from "./install";
 export { monetaIdentityFromUpgrade, pluginUserToken } from "./bridge";
